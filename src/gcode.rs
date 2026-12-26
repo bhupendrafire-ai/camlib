@@ -13,6 +13,7 @@ pub mod carvera;
 pub mod controller;
 pub mod decode;
 pub mod engine;
+pub mod fanuc_0i_mb;
 pub mod haas;
 pub mod machine;
 pub mod post;

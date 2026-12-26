@@ -1,6 +1,10 @@
-# FANUC 0i-MB Python reference
+# FANUC 0i-MB reference
 
-`examples/fanuc_0imb_post.py` is an ordinary Python machine/post/decoder extension.
+`examples/fanuc_0imb_post.py` is an ordinary Python machine/post/decoder extension,
+and the same contract also runs in Rust without Python via
+`controller.name="fanuc_0i_mb"` (`src/gcode/fanuc_0i_mb.rs` and
+`src/gcode/decode/fanuc_0i_mb.rs`; see
+[Posting without Python](posts.md#named-controller-posts)).
 It supports one bounded three-axis milling subset of **FANUC 0i-MB,
 B-63844EN/02, February 2003**. It does not establish compatibility with 0i-F,
 0i-F Plus, 30i/31i/32i, or an unspecified machine builder's configuration.

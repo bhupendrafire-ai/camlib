@@ -364,7 +364,7 @@ different quantities; setting one does not replace another.
 
 ## Posting
 
-Machines and posts are Python; the named Haas NGC 2020 and Makera Carvera references, default post and declared dialects also
+Machines and posts are Python; the named Haas NGC 2020, Makera Carvera and FANUC 0i-MB references, default post and declared dialects also
 run in Rust, without Python, with byte-identical output. Posts for machines with
 rotary axes are Python, except setups held at an angle by a table
 ([Posting without Python](posts.md#posting-without-python-rust-webassembly)).
@@ -399,8 +399,9 @@ controller parameters, real offsets) is outside what camlib can check.
 
 LinuxCNC is the `GCodeDialect.linuxcnc()` dialect of an ordinary `Machine`.
 Haas NGC 2020 also runs in Rust via the explicit `controller.name="haas_ngc"`
-machine JSON contract; [Makera Carvera](carvera-post.md) uses `controller.name="carvera"`.
-Both Python examples stay available. Remaining controller
+machine JSON contract; [Makera Carvera](carvera-post.md) uses `controller.name="carvera"`,
+and [FANUC 0i-MB](fanuc-0imb-post.md) uses `controller.name="fanuc_0i_mb"`.
+All three Python examples stay available. Remaining controller
 subclasses require Python. Rust job replay does not yet support lathe setups.
 
 Python controller posts (examples): GRBL 1.1h (laser mode `M4 S`), Haas NGC, Makera Carvera,

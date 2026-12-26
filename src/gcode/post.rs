@@ -100,6 +100,8 @@ pub struct DefaultPost {
     /// may be written separately).
     covered_probe: bool,
     tool_setting: Option<ToolSetting>,
+    /// Active FANUC 0i-MB tool table entry for explicit G1 G43/G49 blocks.
+    fanuc_active_tool: Option<ToolSetting>,
     /// Each program tool's cutter radius (a probe's stylus ball), by id:
     /// probing cycles are laid out from them.
     pub radii: BTreeMap<String, f64>,
@@ -120,6 +122,7 @@ pub struct DefaultPost {
 /// follows.
 pub const VERSION: &str = "2";
 pub const CARVERA_VERSION: &str = "carvera-nominal-2";
+pub const FANUC_0I_MB_VERSION: &str = "fanuc-0imb-2003-1";
 pub const HAAS_VERSION: &str = "haas-ngc-2020-2";
 
 fn invalid_block(line: &str) -> bool {
@@ -261,6 +264,7 @@ impl DefaultPost {
             covered: 0,
             covered_probe: false,
             tool_setting: None,
+            fanuc_active_tool: None,
             radii: BTreeMap::new(),
             work_offset: None,
             probe_label: 100,
@@ -379,14 +383,17 @@ impl DefaultPost {
             decimals as usize,
         )?;
         match &self.machine.controller {
-            Some(Controller::HaasNGC(_)) if dimensional => {
+            Some(Controller::HaasNGC(_)) | Some(Controller::Fanuc0iMB(_)) if dimensional => {
                 for w in &mut words {
                     if !w.contains('.') {
                         w.push('.');
                     }
                 }
             }
-            None | Some(Controller::HaasNGC(_)) | Some(Controller::Carvera(_)) => {}
+            None
+            | Some(Controller::HaasNGC(_))
+            | Some(Controller::Carvera(_))
+            | Some(Controller::Fanuc0iMB(_)) => {}
         }
         Ok(words)
     }
@@ -537,6 +544,23 @@ impl DefaultPost {
         }
     }
 
+    fn fanuc_cancel_length(&mut self) -> Result<(), String> {
+        if let Some(active) = self.fanuc_active_tool.take() {
+            let pos = self
+                .position_mm
+                .ok_or("FANUC length cancellation requires active position")?;
+            let z = pos[2] + active.gauge_length_mm;
+            let traverse = self
+                .machine
+                .traverse_feed_mm_min
+                .ok_or("FANUC length cancellation requires traverse_feed_mm_min")?;
+            let mut block = vec!["G1 G49".to_string()];
+            block.extend(self.words(&["Z", "F"], &[z, traverse], true)?);
+            self.emit_owned(block)?;
+        }
+        Ok(())
+    }
+
     fn on_event(&mut self, event: &Event) -> Result<(), String> {
         let d = self.machine.dialect.clone();
         match event {
@@ -558,6 +582,27 @@ impl DefaultPost {
                 if let Some(Controller::Carvera(_)) = &self.machine.controller {
                     self.emit(&["G53 G0 Z-3"])?;
                     return self.emit(&[&format!("T{number}"), "M6"]);
+                }
+                if let Some(Controller::Fanuc0iMB(f)) = self.machine.controller.clone() {
+                    self.fanuc_cancel_length()?;
+                    let tool = self
+                        .machine
+                        .tools
+                        .iter()
+                        .find(|t| t.number == *number && t.length_register == *length_register)
+                        .cloned()
+                        .ok_or("FANUC tool change requires declared tool table entry")?;
+                    let after_z = f.tip_z_after_change_mm(&self.machine, &tool)?;
+                    let traverse = self
+                        .machine
+                        .traverse_feed_mm_min
+                        .ok_or("FANUC length activation requires traverse_feed_mm_min")?;
+                    self.fanuc_active_tool = Some(tool);
+                    self.emit(&[&format!("T{number}")])?;
+                    self.emit(&[d.code("tool_change")?])?;
+                    let mut block = vec!["G1 G43".to_string(), format!("H{length_register}")];
+                    block.extend(self.words(&["Z", "F"], &[after_z, traverse], true)?);
+                    return self.emit_owned(block);
                 }
                 if d.tool_change == "lathe_t" {
                     if !((1..=99).contains(number) && (1..=99).contains(length_register)) {
@@ -1280,6 +1325,12 @@ impl DefaultPost {
                 self.emit(&["%"])?;
                 self.emit(&[&format!("O{number}")])?;
             }
+            Some(Controller::Fanuc0iMB(f)) => {
+                let number = f.program_number;
+                self.fanuc_active_tool = None;
+                self.emit(&["%"])?;
+                self.emit(&[&format!("O{number}")])?;
+            }
             None | Some(Controller::Carvera(_)) => {}
         }
         self.geometry_tolerance_mm = tolerance_mm;
@@ -1349,6 +1400,13 @@ impl DefaultPost {
                 self.emit(&["G187"])?;
                 self.emit(&["G61"])?;
             }
+            Some(Controller::Fanuc0iMB(_)) => {
+                for line in &mut self.lines {
+                    if line == "G52" {
+                        *line = "G52 X0. Y0. Z0.".into();
+                    }
+                }
+            }
             None | Some(Controller::Carvera(_)) => {}
         }
         self.spindle_on = false;
@@ -1367,6 +1425,9 @@ impl DefaultPost {
             ),
             (Some(Controller::HaasNGC(_)), "tapping" | "left_tapping") => Some(
                 "declare rigid_tapping=True on the Haas machine if its rigid tapping option is installed",
+            ),
+            (Some(Controller::Fanuc0iMB(_)), "tapping" | "left_tapping") => Some(
+                "declare the control's rigid tapping on the FANUC machine (define_machine): rigid_tapping=True if parameter No. 5200#0 is 1, or rigid_tapping_m29=True if it is 0 (M29 S selects rigid mode)",
             ),
             _ => None,
         }
@@ -1519,7 +1580,7 @@ impl DefaultPost {
                     }
                 }
             }
-            None | Some(Controller::Carvera(_)) => {}
+            None | Some(Controller::Carvera(_)) | Some(Controller::Fanuc0iMB(_)) => {}
         }
         let d = self.machine.dialect.clone();
         let effect = cycle_effect(*cycle);
@@ -1822,7 +1883,8 @@ impl DefaultPost {
         match (&self.machine.controller, circular) {
             (None, _)
             | (Some(Controller::HaasNGC(_)), None)
-            | (Some(Controller::Carvera(_)), _) => {}
+            | (Some(Controller::Carvera(_)), _)
+            | (Some(Controller::Fanuc0iMB(_)), _) => {}
             (Some(Controller::HaasNGC(_)), Some((plane, sweep, helix))) => {
                 if plane != crate::motion::Plane::Xy {
                     return Err("native Haas reference arc requires G17".into());
@@ -2020,6 +2082,14 @@ impl DefaultPost {
         if !d.declares("tap_synchronized") && d.declares(cycle) {
             self.cycle_plane()?;
         }
+        if let Some(Controller::Fanuc0iMB(f)) = &self.machine.controller
+            && f.rigid_tapping_m29
+            && end[2] < start[2]
+            && rpm > 0.
+        {
+            let speed = self.word(&d.speed_word, rpm, false)?;
+            self.emit(&["M29", &speed])?;
+        }
         let feed = motion
             .feed_mm_min
             .ok_or("tapping needs its synchronized feed")?;
@@ -2141,6 +2211,17 @@ impl DefaultPost {
             return self.emit(&["M30"]);
         }
         let d = self.machine.dialect.clone();
+        if let Some(Controller::Fanuc0iMB(_)) = &self.machine.controller {
+            if self.spindle_on {
+                self.emit(&[d.code("spindle_off")?])?;
+            }
+            if self.coolant_mode != Coolant::Off {
+                self.emit(&[d.code("coolant_off")?])?;
+            }
+            self.fanuc_cancel_length()?;
+            self.emit(&["M30"])?;
+            return self.emit(&["%"]);
+        }
         for effect in ["spindle_off", "coolant_off", "length_off", "end"] {
             // Omit a stop only when this post knows the state is already off.
             if effect == "spindle_off" && !self.spindle_on {
@@ -2155,7 +2236,7 @@ impl DefaultPost {
             Some(Controller::HaasNGC(_)) => {
                 self.emit(&["%"])?;
             }
-            None | Some(Controller::Carvera(_)) => {}
+            None | Some(Controller::Carvera(_)) | Some(Controller::Fanuc0iMB(_)) => {}
         }
         Ok(())
     }

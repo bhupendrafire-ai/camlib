@@ -12,12 +12,14 @@ use crate::motion::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 mod carvera;
+mod fanuc_0i_mb;
 mod haas;
 mod probe;
 
 /// The version string of the Python decoder this one follows.
 pub const VERSION: &str = "configured_motion_native_v1";
 pub const CARVERA_VERSION: &str = "carvera-nominal-2";
+pub const FANUC_0I_MB_VERSION: &str = "fanuc-0imb-2003-1";
 pub const HAAS_VERSION: &str = "haas-ngc-2020-nominal-1";
 
 pub fn plane_name(p: Plane) -> &'static str {
@@ -162,6 +164,7 @@ fn unused(values: &[(char, f64)], used: &BTreeSet<char>) -> Result<(), String> {
 
 #[derive(Clone)]
 pub struct Decoder {
+    fanuc: fanuc_0i_mb::FanucState,
     haas: haas::HaasState,
     carvera_retracted: bool,
     carvera_air_sync_pending: bool,
@@ -287,6 +290,7 @@ impl Decoder {
             rpm: 0.,
             coolant: Coolant::Off,
             ended: false,
+            fanuc: fanuc_0i_mb::FanucState::default(),
             haas: haas::HaasState::default(),
             carvera_retracted: false,
             carvera_air_sync_pending: false,
@@ -328,6 +332,7 @@ impl Decoder {
                     Err("Carvera M400 must immediately precede M7 or M9".into())
                 }
                 None | Some(Controller::Carvera(_)) => Ok(()),
+                Some(Controller::Fanuc0iMB(_)) => self.fanuc_initialized(),
                 Some(Controller::HaasNGC(h)) => self.haas_initialized(h),
             }
         } else {
@@ -443,6 +448,7 @@ impl Decoder {
             None => self.read_base(line, context),
             Some(Controller::HaasNGC(h)) => self.read_haas(&h, line, context),
             Some(Controller::Carvera(c)) => self.read_carvera(&c, line, context),
+            Some(Controller::Fanuc0iMB(f)) => self.read_fanuc(&f, line, context),
         }
     }
 
@@ -1989,7 +1995,10 @@ impl Decoder {
             {
                 return Err("Haas Setting15 T/H disagreement".into());
             }
-            None | Some(Controller::HaasNGC(_)) | Some(Controller::Carvera(_)) => {}
+            None
+            | Some(Controller::HaasNGC(_))
+            | Some(Controller::Carvera(_))
+            | Some(Controller::Fanuc0iMB(_)) => {}
         }
 
         let Some(active) = self.active.clone() else {

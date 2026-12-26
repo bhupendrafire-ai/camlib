@@ -1,6 +1,8 @@
 //! Named controller dispatch. Every controller-dependent hook matches the
 //! variant exhaustively: adding a controller must never inherit another's words.
-use super::{carvera::Carvera, decode, haas::HaasNGC, machine::Machine, post};
+use super::{
+    carvera::Carvera, decode, fanuc_0i_mb::Fanuc0iMB, haas::HaasNGC, machine::Machine, post,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -10,12 +12,15 @@ pub enum Controller {
     HaasNGC(HaasNGC),
     #[serde(rename = "carvera")]
     Carvera(Carvera),
+    #[serde(rename = "fanuc_0i_mb")]
+    Fanuc0iMB(Fanuc0iMB),
 }
 impl Controller {
     pub fn validate(&self, machine: &Machine) -> Result<(), String> {
         match self {
             Self::HaasNGC(h) => h.validate(machine),
             Self::Carvera(c) => c.validate(machine),
+            Self::Fanuc0iMB(f) => f.validate(machine),
         }
     }
 }
@@ -38,6 +43,12 @@ pub fn identity(controller: Option<&Controller>) -> Identity {
             post_version: post::CARVERA_VERSION,
             decoder: "camlib::gcode::decode::Carvera",
             decoder_version: decode::CARVERA_VERSION,
+        },
+        Some(Controller::Fanuc0iMB(_)) => Identity {
+            post: "camlib::gcode::post::Fanuc0iMB",
+            post_version: post::FANUC_0I_MB_VERSION,
+            decoder: "camlib::gcode::decode::Fanuc0iMB",
+            decoder_version: decode::FANUC_0I_MB_VERSION,
         },
         Some(Controller::HaasNGC(_)) => Identity {
             post: "camlib::gcode::post::HaasNGC",

@@ -79,6 +79,7 @@ modules! {
     rotary,
     roughing,
     rust_carvera_post,
+    rust_fanuc_0imb_post,
     rust_haas_post,
     rust_post,
     shadow_closing,

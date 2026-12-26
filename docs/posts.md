@@ -1015,7 +1015,7 @@ jobs with canned cycles, tapping, cutter compensation, dwells, plasma words,
 probing cycles on both probing back ends (LinuxCNC G38.x and Inspection Plus
 macros, #147), lowering, inch output and traverse feeds). Posts you write in Python stay
 Python. The default post, dialects declared as data, and the explicitly named
-Haas NGC and Makera Carvera reference posts run in Rust. Other controller subclasses remain Python.
+Haas NGC, Makera Carvera and FANUC 0i-MB reference posts run in Rust. Other controller subclasses remain Python.
 
 The machine and its dialect cross as JSON: `Machine.to_dict()`, the same form
 a posted run records as its `definition["machine"]`, with the #116
@@ -1064,6 +1064,18 @@ there are no inferred machine values. Complete synthetic inputs are in
 [`fixtures/posts/rust/haas-drill.json`](../fixtures/posts/rust/haas-drill.json)
 and [`haas-program.json`](../fixtures/posts/rust/haas-program.json). The base machine and `crash_model` stay
 in their existing locations. Rust validates the same reference premises.
+
+[FANUC 0i-MB](fanuc-0imb-post.md) uses `"name": "fanuc_0i_mb"` for the
+B-63844EN/02 (February 2003, offset memory A) reference subset.
+`examples/fanuc_0imb_post.py`'s `ReferenceMachine.to_dict()` packs its
+controller premises (units/standard startup, zero G92, OEM M codes, program
+number, optional stop, peck/chip-break/fine-bore parameters, mutually exclusive
+`rigid_tapping`/`rigid_tapping_m29`, and Renishaw Inspection Plus settings)
+under `definition["machine"]["controller"]`. Synthetic inputs are in
+[`fixtures/posts/rust/fanuc-0imb-drill.json`](../fixtures/posts/rust/fanuc-0imb-drill.json)
+and [`fanuc-0imb-program.json`](../fixtures/posts/rust/fanuc-0imb-program.json).
+As with Haas, calling Python posting with a declared FANUC 0i-MB machine and
+omitted or mismatched post/decoder classes refuses before producing any blocks.
 
 **Compatibility:** Haas Python posting definitions now record reference-specific
 fields under `definition["machine"]["controller"]`, rather than flat under

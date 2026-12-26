@@ -114,6 +114,14 @@ class ReferenceMachine(Machine):
     inspection_plus_switching: bool = False
     reference: str = 'FANUC 0i-MB;B-63844EN/02 February2003;length-offset-A'
 
+    def to_dict(self):
+        data = super().to_dict()
+        from dataclasses import fields
+
+        names = {f.name for f in fields(ReferenceMachine)} - {f.name for f in fields(Machine)}
+        data['controller'] = dict(name='fanuc_0i_mb', **{k: data.pop(k) for k in sorted(names)})
+        return data
+
     def __post_init__(self):
         super().__post_init__()
         object.__setattr__(self, 'g92_shift_mm', tuple(self.g92_shift_mm))
@@ -279,6 +287,7 @@ def define_machine(
 
 
 class Fanuc0iMBPost(GCodePost):
+    controller_name = 'fanuc_0i_mb'
     version = 'fanuc-0imb-2003-1'
     # What to declare to have this post write what a refusal names (#582).
     machine_options = dict.fromkeys(
@@ -345,6 +354,7 @@ class Fanuc0iMBPost(GCodePost):
 class Fanuc0iMBDecoder(NativeGCodeDecoder):
     """Read actual words; explicit compensation blocks must preserve physical tip."""
 
+    controller_name = 'fanuc_0i_mb'
     version = 'fanuc-0imb-2003-1'
 
     def __init__(self, machine, program):
