@@ -1033,3 +1033,38 @@ fn upright_work_stays_three_axis_and_operations_round_trip() {
     low.clearance_z_mm = 0.5;
     assert!(refusal(low, &ball(), &stock).contains("above the stock top"));
 }
+
+#[test]
+fn avoid_preserves_blocked_reason_when_tilt_limit_cannot_clear() {
+    // A floor with two tall walls trapping the holder: a 2-degree tilt limit
+    // cannot clear either wall, so `avoid` must return the exact same `Blocked`
+    // reason as `place` at the base axis.
+    let mut part = plate(20., [-10., 10.]).triangles.as_ref().clone();
+    for x in [-6., 6.] {
+        let (a, b, c, d) = (
+            [x, -10., 0.],
+            [x, 10., 0.],
+            [x, 10., 60.],
+            [x, -10., 60.],
+        );
+        part.extend([[a, b, c], [a, c, d]]);
+    }
+    let placer = Placer {
+        tool: ball().prepare().unwrap(),
+        part: ObliqueSurface::new(&mesh(part, 0.), &NEVER).unwrap(),
+        machine: None,
+        allowance_mm: 0.,
+        path_error_mm: 0.005,
+        surface_error_mm: 0.,
+        clearance_mm: 0.5,
+    };
+    let contact = Contact::new([0., 0., 0.], [0., 0., 1.], [0., 1., 0.]).unwrap();
+    let base = [0., 0., 1.];
+    let expected = placer.place(&contact, base, &NEVER).unwrap().unwrap_err();
+    let limited = placer
+        .avoid(&contact, base, 2f64.to_radians(), None, &NEVER)
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(limited, expected);
+    assert!(!placer.clear(([0., 0., 0.], base), ([0., 0., 0.], base), &NEVER).unwrap());
+}

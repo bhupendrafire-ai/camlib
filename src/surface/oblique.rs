@@ -718,10 +718,14 @@ fn nearest_on_triangle([a, b, c]: [Vec3; 3]) -> (Vec3, u8) {
 }
 
 /// The greatest value of a concave function on `[lo, hi]`, and where.
-fn peak(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, steps: usize) -> (f64, f64) {
+/// Stops early once the interval is narrower than `tol` (0 runs all `steps`).
+fn peak(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, tol: f64, steps: usize) -> (f64, f64) {
+    let mut best = (lo, f(lo));
+    if hi <= lo {
+        return best;
+    }
     let share = (5f64.sqrt() - 1.) / 2.;
     let (mut a, mut b) = (lo, hi);
-    let mut best = (lo, f(lo));
     let mut try_at = |x: f64| {
         let y = f(x);
         if y > best.1 {
@@ -730,9 +734,15 @@ fn peak(mut f: impl FnMut(f64) -> f64, lo: f64, hi: f64, steps: usize) -> (f64, 
         y
     };
     try_at(hi);
+    if b - a <= tol {
+        return best;
+    }
     let (mut x1, mut x2) = (b - share * (b - a), a + share * (b - a));
     let (mut f1, mut f2) = (try_at(x1), try_at(x2));
     for _ in 0..steps {
+        if b - a <= tol {
+            break;
+        }
         if f1 < f2 {
             a = x1;
             (x1, f1) = (x2, f2);
@@ -777,6 +787,8 @@ enum Apart {
     /// over the tip of what was proven of its cutting part.
     Proven([f64; 2]),
     Stopped(PoseClearance),
+    /// A proof stopped and the caller asked only whether the move is clear.
+    NotClear,
 }
 
 /// Some of a part's facets, and how deep the cutting part may come into them.
@@ -798,6 +810,18 @@ impl PartPiece<'_> {
         clearance_mm: f64,
         max_tests: usize,
         cancel: &impl CancelSignal,
+    ) -> Result<Apart, String> {
+        self.apart_inner(tool, pose, clearance_mm, max_tests, cancel, true)
+    }
+
+    fn apart_inner(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        clearance_mm: f64,
+        max_tests: usize,
+        cancel: &impl CancelSignal,
+        explain: bool,
     ) -> Result<Apart, String> {
         let (surface, gouge_tolerance_mm) = (self.surface, self.depth_mm);
         if !(gouge_tolerance_mm.is_finite() && gouge_tolerance_mm > 0.) {
@@ -843,7 +867,12 @@ impl PartPiece<'_> {
         if let Some(real) = tool.cutter().solid() {
             let body = cutting(*real, tool.cutter().top_share(), true);
             if let Some(stop) = surface.prove(&body, &mut check)? {
-                return Ok(Apart::Stopped(surface.explain(&body, stop, &check)?));
+                return if explain {
+                    Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
+                } else {
+                    cancelled(check.cancel)?;
+                    Ok(Apart::NotClear)
+                };
             }
             core = body.proven;
         } else if let Some(shape) = tool.cutter().indexable() {
@@ -853,7 +882,12 @@ impl PartPiece<'_> {
                 let [r, z] = region.bounds();
                 let body = cutting(Solid::frustum(z, [r[1]; 2]), 1., false);
                 if let Some(stop) = surface.prove(&body, &mut check)? {
-                    return Ok(Apart::Stopped(surface.explain(&body, stop, &check)?));
+                    return if explain {
+                        Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
+                    } else {
+                        cancelled(check.cancel)?;
+                        Ok(Apart::NotClear)
+                    };
                 }
             }
             let radius = definition.cutter.diameter_mm / 2.;
@@ -885,7 +919,12 @@ impl PartPiece<'_> {
             for part in parts {
                 let body = blunt(part.name, &part.solid);
                 if let Some(stop) = surface.prove(&body, &mut check)? {
-                    return Ok(Apart::Stopped(surface.explain(&body, stop, &check)?));
+                    return if explain {
+                        Ok(Apart::Stopped(surface.explain(&body, stop, &check)?))
+                    } else {
+                        cancelled(check.cancel)?;
+                        Ok(Apart::NotClear)
+                    };
                 }
             }
         }
@@ -1110,6 +1149,35 @@ impl ObliqueSurface {
             .map(|(found, _)| found)
     }
 
+    /// Whether `check_move` proves the move clear, without running failure
+    /// diagnostics (`explain`/`deepest`) when a proof stops.
+    ///
+    /// Enforces the exact same validation, cancellation, proof budget, and
+    /// `outside` checks as `check_move`: returns `Ok(true)` if and only if
+    /// `check_move` returns `Ok(PoseClearance::Clear)`.
+    pub fn is_clear(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        gouge_tolerance_mm: f64,
+        clearance_mm: f64,
+        max_tests: usize,
+        cancel: &impl CancelSignal,
+    ) -> Result<bool, String> {
+        let every = PartPiece {
+            name: "part",
+            surface: self,
+            depth_mm: gouge_tolerance_mm,
+            end_mm: None,
+        };
+        let Apart::Proven(heights) =
+            every.apart_inner(tool, pose, clearance_mm, max_tests, cancel, false)?
+        else {
+            return Ok(false);
+        };
+        self.outside_clear(tool, pose, heights)
+    }
+
     /// `check_move` where some faces of the part allow a deeper cut than the
     /// others: `pieces` are the part's facets, sorted, and `self` is all of
     /// them, which says on which side of the part the tool is. A gouge in any
@@ -1139,6 +1207,9 @@ impl ObliqueSurface {
                 Apart::Stopped(found) => {
                     unproven.get_or_insert((found, piece.name));
                 }
+                Apart::NotClear => {
+                    return Err("internal error: explain disabled in check_pieces".into());
+                }
             }
         }
         match (unproven, proven) {
@@ -1146,6 +1217,22 @@ impl ObliqueSurface {
             (None, Some(heights)) => Ok((self.outside(tool, pose, heights)?, "part")),
             (None, None) => Err("a part in pieces needs at least one".into()),
         }
+    }
+
+    fn outside_clear(
+        &self,
+        tool: &PreparedAssembly,
+        pose: &PoseMove,
+        [bottom, top]: [f64; 2],
+    ) -> Result<bool, String> {
+        let start = pose.pose(0.)?;
+        let (_, around) = tool.noncutting_solids();
+        let middle = (bottom + top) / 2.;
+        let (crossings, first) = self.crossings(&start, middle);
+        if crossings % 2 == 1 || first < around.heights()[1] {
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// The other half of `check_move`: a tool whose every sweep is clear of
@@ -1248,6 +1335,8 @@ impl ObliqueSurface {
             check.tests += 1;
             let middle = from + (to - from) / 2.;
             let piece = check.pose.piece(from, to)?;
+            let standing =
+                check.fixed && piece.start.tip == piece.end.tip && piece.tip_error_mm == 0.;
             let blocked = if !check.fixed && piece.axis_error_rad > MOST_TURN_RAD {
                 None
             } else {
@@ -1268,16 +1357,19 @@ impl ObliqueSurface {
                 }
                 blocked
             };
-            if let Some(t) = blocked {
-                let still = Stretch::still(&check.pose.pose(middle)?, check.guard);
-                if to - from < LEAST_SHARE
-                    || !still.triangle_clear(&body.proven, body.need, &self.triangles[t as usize])
-                {
-                    return Ok(Some(Stop {
-                        at: middle,
-                        spent: false,
-                    }));
-                }
+            if let Some(t) = blocked
+                && (standing
+                    || to - from < LEAST_SHARE
+                    || !Stretch::still(&check.pose.pose(middle)?, check.guard).triangle_clear(
+                        &body.proven,
+                        body.need,
+                        &self.triangles[t as usize],
+                    ))
+            {
+                return Ok(Some(Stop {
+                    at: middle,
+                    spent: false,
+                }));
             }
             if check.tests >= check.max_tests {
                 return Ok(Some(Stop {
@@ -1331,8 +1423,12 @@ impl ObliqueSurface {
             for t in &self.triangles[first..first + node.count as usize] {
                 let [a, b, c] = t.map(|p| frame.local(p));
                 let middle = mul(add(add(a, b), c), 1. / 3.);
-                for p in [a, b, c, middle] {
+                let mut mid_depth = 0.;
+                for (idx, p) in [a, b, c, middle].into_iter().enumerate() {
                     let d = depth(p);
+                    if idx == 3 {
+                        mid_depth = d;
+                    }
                     if d > deep.0 {
                         deep = (d, add(pose.tip, frame.direction(p)));
                     }
@@ -1341,15 +1437,36 @@ impl ObliqueSurface {
                     .map(|p| length(sub(p, middle)))
                     .into_iter()
                     .fold(0., f64::max);
-                if depth(middle) + size <= deep.0 + 1e-6 {
+                if mid_depth + size <= deep.0 + 1e-6 {
                     continue;
                 }
                 // Concave over the triangle, so over the lines across it too.
-                let on = |s: f64, t: f64| add(a, add(mul(sub(b, a), s - t), mul(sub(c, a), t)));
-                let across = |s: f64| peak(|t| depth(on(s, t)), 0., s, 48);
-                let (s, d) = peak(|s| across(s).1, 0., 1., 48);
+                // Distance is 1-Lipschitz, so stopping once the parameter span
+                // corresponds to <= 1e-8 mm bounds the remaining error to 1e-8 mm.
+                let ab = sub(b, a);
+                let ac = sub(c, a);
+                let bc_len = length(sub(c, b));
+                let outer_len = length(ab).max(length(ac));
+                let inner_tol = if bc_len > 0. { 1e-8 / bc_len } else { 1. };
+                let outer_tol = if outer_len > 0. { 1e-8 / outer_len } else { 1. };
+                let on = |s: f64, t: f64| add(a, add(mul(ab, s - t), mul(ac, t)));
+                let across = |s: f64| peak(|t| depth(on(s, t)), 0., s, inner_tol, 48);
+                let mut best_st = (0., 0., f64::NEG_INFINITY);
+                let (_, d) = peak(
+                    |s| {
+                        let (t_at, d) = across(s);
+                        if d > best_st.2 {
+                            best_st = (s, t_at, d);
+                        }
+                        d
+                    },
+                    0.,
+                    1.,
+                    outer_tol,
+                    48,
+                );
                 if d > deep.0 {
-                    deep = (d, add(pose.tip, frame.direction(on(s, across(s).0))));
+                    deep = (d, add(pose.tip, frame.direction(on(best_st.0, best_st.1))));
                 }
             }
         }

@@ -754,6 +754,10 @@ fn random_moves_against_a_sampled_motion() {
         let found = surface
             .check_move(tool, &pose, 0.02, 0., 200_000, &never)
             .unwrap();
+        let is_clear = surface
+            .is_clear(tool, &pose, 0.02, 0., 200_000, &never)
+            .unwrap();
+        assert_eq!(is_clear, clear(&found), "{k}: is_clear disagreed with check_move ({found:?})");
         if inside {
             hits += 1;
             assert!(!clear(&found), "{k}: samples are inside the tool");
@@ -808,4 +812,72 @@ fn a_barrel_down_a_curved_wall_with_a_turning_axis() {
             "{k}: {found:?}"
         );
     }
+}
+
+#[test]
+fn is_clear_matches_check_move_across_verdicts_and_errors() {
+    let up = [0., 0., 1.];
+    let block = cuboid([-30., -30., -10.], [30., 30., 0.]);
+    let tool = assembly(cutter(CutterShape::Ball, 6., 12.));
+    let across = |z: f64| swing([[-10., 0., z], [10., 0., z]], up, up);
+    let assert_same = |surface: &ObliqueSurface,
+                       tool: &PreparedAssembly,
+                       pose: &PoseMove,
+                       tol: f64,
+                       clearance: f64,
+                       max_tests: usize| {
+        let detailed = surface.check_move(tool, pose, tol, clearance, max_tests, &never);
+        let fast = surface.is_clear(tool, pose, tol, clearance, max_tests, &never);
+        match (detailed, fast) {
+            (Ok(found), Ok(ok)) => assert_eq!(ok, clear(&found), "{found:?}"),
+            (Err(a), Err(b)) => assert_eq!(a, b),
+            (d, f) => panic!("check_move={d:?}, is_clear={f:?}"),
+        }
+    };
+
+    // Rough mesh: unproven in contact, clear above error, gouge below.
+    let rough = index(block.clone(), 0.03);
+    for z in [-0.051, 0.0, 0.031] {
+        assert_same(&rough, &tool, &across(z), 0.02, 0., 100_000);
+    }
+
+    // Work budget exhausted vs sufficient on a turning-axis move.
+    let surface = index(block.clone(), 0.);
+    let (s, c) = 0.5f64.sin_cos();
+    let swung = swing([[-10., 0., 0.5], [10., 0., 0.5]], [s, 0., c], [-s, 0., c]);
+    assert_same(&surface, &tool, &swung, 0.02, 0., 1);
+    assert_same(&surface, &tool, &swung, 0.02, 0., 100_000);
+
+    // Holder clearance boundary (clear at 0.49, unproven at 0.6).
+    let mut tall = block.clone();
+    tall.extend(cuboid([-5., 8.5, 0.], [5., 20., 50.]));
+    let tall_surface = index(tall, 0.);
+    assert_same(&tall_surface, &tool, &across(0.), 0.02, 0.49, 10_000);
+    assert_same(&tall_surface, &tool, &across(0.), 0.02, 0.6, 10_000);
+
+    // Wholly inside closed mesh vs open mesh (crossings % 2 == 1).
+    let huge = cuboid([-100., -100., -200.], [100., 100., 200.]);
+    let closed_huge = index(huge.clone(), 0.);
+    assert_same(&closed_huge, &tool, &across(159.), 0.02, 0., 100_000);
+    assert_same(&closed_huge, &tool, &across(0.), 0.02, 0., 100_000);
+    let open: Vec<_> = huge
+        .into_iter()
+        .filter(|t| t.iter().any(|p| p[2] > 0.))
+        .collect();
+    assert_same(&index(open, 0.), &tool, &across(0.), 0.02, 0., 100_000);
+
+    // Invalid parameters and cancellation.
+    for (tolerance, clearance) in [(0., 0.), (f64::NAN, 0.), (0.01, -1.)] {
+        assert_same(&surface, &tool, &across(0.), tolerance, clearance, 100);
+    }
+    assert!(
+        surface
+            .is_clear(&tool, &across(0.), 0.02, 0., 100, &|| true)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+
+    // Beam tool refused identically.
+    let beam = assembly(cutter(CutterShape::Beam, 2., 10.));
+    assert_same(&surface, &beam, &across(5.), 0.02, 0., 1000);
 }

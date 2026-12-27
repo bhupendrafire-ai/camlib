@@ -294,13 +294,12 @@ impl Placer {
             contact.feed,
         )
     }
-    /// The tool set on `contact` along `axis`, or why it cannot be.
-    pub fn place(
+    fn seat(
         &self,
         contact: &Contact,
         axis: Vec3,
         cancel: &impl CancelSignal,
-    ) -> Result<Result<Placed, Blocked>, String> {
+    ) -> Result<Result<(Placed, bool, f64), Blocked>, String> {
         if cancel.is_cancelled() {
             return Err("multi-axis planning cancelled".into());
         }
@@ -336,12 +335,40 @@ impl Placer {
             axis,
             lift_mm: lift,
         };
+        Ok(Ok((placed, far, deep)))
+    }
+    /// The tool set on `contact` along `axis`, or why it cannot be.
+    pub fn place(
+        &self,
+        contact: &Contact,
+        axis: Vec3,
+        cancel: &impl CancelSignal,
+    ) -> Result<Result<Placed, Blocked>, String> {
+        let (placed, far, deep) = match self.seat(contact, axis, cancel)? {
+            Ok(seated) => seated,
+            Err(why) => return Ok(Err(why)),
+        };
         Ok(match self.stands(&placed, cancel)? {
             PoseClearance::Clear => Ok(placed),
             PoseClearance::Gouge { .. } if far => Err(Blocked::Gouge(deep)),
             PoseClearance::Gouge { .. } => Err(Blocked::Assembly),
             PoseClearance::Unproven { reason, .. } => Err(Blocked::Unproven(reason)),
         })
+    }
+    /// `place` when the caller only needs whether the pose stands clear:
+    /// avoids `explain`/`deepest` diagnostics on rejected candidate tilts.
+    fn place_clear(
+        &self,
+        contact: &Contact,
+        axis: Vec3,
+        cancel: &impl CancelSignal,
+    ) -> Result<Option<Placed>, String> {
+        let Ok((placed, _, _)) = self.seat(contact, axis, cancel)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .clear((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)?
+            .then_some(placed))
     }
     fn stands(&self, placed: &Placed, cancel: &impl CancelSignal) -> Result<PoseClearance, String> {
         self.check((placed.tip, placed.axis), (placed.tip, placed.axis), cancel)
@@ -373,10 +400,14 @@ impl Placer {
         to: (Vec3, Vec3),
         cancel: &impl CancelSignal,
     ) -> Result<bool, String> {
-        Ok(matches!(
-            self.check(from, to, cancel)?,
-            PoseClearance::Clear
-        ))
+        self.part.is_clear(
+            &self.tool,
+            &straight(from, to)?,
+            self.path_error_mm + self.surface_error_mm,
+            self.clearance_mm,
+            MAX_TESTS,
+            cancel,
+        )
     }
     /// The tool set on `contact` along `base`, or turned from it by the least
     /// angle, within `limit` (radians), at which it stands clear.
@@ -404,12 +435,11 @@ impl Placer {
         prefer: Option<Vec3>,
         cancel: &impl CancelSignal,
     ) -> Result<Result<Placed, Blocked>, String> {
-        let why = match self.place(contact, base, cancel)? {
-            Ok(placed) => return Ok(Ok(placed)),
-            Err(why) => why,
-        };
         if limit <= 0. {
-            return Ok(Err(why));
+            return self.place(contact, base, cancel);
+        }
+        if let Some(placed) = self.place_clear(contact, base, cancel)? {
+            return Ok(Ok(placed));
         }
         let lead = prefer
             .and_then(|p| tangent(p, base))
@@ -470,7 +500,10 @@ impl Placer {
                 held = clear;
             }
         }
-        Ok(best.map(|b| b.placed).ok_or(why))
+        match best {
+            Some(b) => Ok(Ok(b.placed)),
+            None => self.place(contact, base, cancel),
+        }
     }
     /// The tool turned by `angle` toward `way`, where it stands clear.
     fn leaning(
@@ -480,8 +513,8 @@ impl Placer {
         angle: f64,
         cancel: &impl CancelSignal,
     ) -> Result<Option<Leaning>, String> {
-        let found = self.place(search.contact, search.axis(way, angle), cancel)?;
-        Ok(found.ok().map(|placed| Leaning { way, angle, placed }))
+        let found = self.place_clear(search.contact, search.axis(way, angle), cancel)?;
+        Ok(found.map(|placed| Leaning { way, angle, placed }))
     }
     /// Down one direction from an angle that clears, to within `width` of one
     /// that does not: in steps that double, then by halves. The base itself
@@ -557,15 +590,18 @@ impl Placer {
         wanted: Vec3,
         cancel: &impl CancelSignal,
     ) -> Result<Placed, String> {
-        if let Ok(there) = self.place(contact, wanted, cancel)? {
+        if let Some(there) = self.place_clear(contact, wanted, cancel)? {
             return Ok(there);
         }
         let (mut low, mut high, mut best) = (0., 1., placed);
         for _ in 0..6 {
             let middle = (low + high) / 2.;
-            match self.place(contact, turned(placed.axis, wanted, middle), cancel)? {
-                Ok(there) => (low, best) = (middle, there),
-                Err(_) => high = middle,
+            if let Some(there) =
+                self.place_clear(contact, turned(placed.axis, wanted, middle), cancel)?
+            {
+                (low, best) = (middle, there);
+            } else {
+                high = middle;
             }
         }
         Ok(best)
