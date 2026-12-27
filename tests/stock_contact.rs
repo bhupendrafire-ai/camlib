@@ -555,3 +555,91 @@ fn budgets_cancellation_options_and_source_identity_are_explicit() {
     assert_eq!(a.pre_generation, 0);
     assert_eq!(a.stock, s.spec().clone());
 }
+
+#[test]
+fn cached_parts_and_root_pruning_preserve_findings_budgets_and_refusals() {
+    let s = prepared();
+    let mut t = tool(CutterShape::Bull {
+        corner_radius_mm: 0.3,
+    });
+    t.cutter.neck = Some(Neck {
+        diameter_mm: 0.8,
+        length_mm: 2.,
+    });
+    t.holders = vec![
+        HolderSection {
+            z_min_mm: 9.,
+            z_max_mm: 15.,
+            radius_min_mm: 2.,
+            radius_max_mm: 3.,
+        },
+        HolderSection {
+            z_min_mm: 15.,
+            z_max_mm: 25.,
+            radius_min_mm: 3.,
+            radius_max_mm: 4.,
+        },
+    ];
+    let p = t.prepare().unwrap();
+
+    // Clear moves reuse cached parts and prune at root without allocating stack tasks.
+    let clear_cut = line([2., 10., 12.], [18., 10., 12.], MoveKind::Cut);
+    let r_cut = stock_contact::check(&s, &p, &clear_cut, Options::default(), &NEVER).unwrap();
+    assert_eq!(r_cut.status, Status::Clear);
+    assert_eq!(r_cut.stats.parts_examined, 4); // neck, shank, 2 holder sections
+    assert_eq!(r_cut.stats.unexamined_parts, 0);
+    assert_eq!(r_cut.stats.nodes, 4);
+
+    let clear_rapid = line([-5., 10., 12.], [25., 10., 12.], MoveKind::Rapid);
+    let r_rapid = stock_contact::check(&s, &p, &clear_rapid, Options::default(), &NEVER).unwrap();
+    assert_eq!(r_rapid.status, Status::Clear);
+    assert_eq!(r_rapid.stats.parts_examined, 5); // cutter + neck + shank + 2 holder sections
+    assert_eq!(r_rapid.stats.unexamined_parts, 0);
+    assert_eq!(r_rapid.stats.nodes, 5);
+
+    // Colliding rapid still catches cutter contact with witness & obstruction height.
+    let hit_rapid = line([-5., 10., 5.], [25., 10., 5.], MoveKind::Rapid);
+    let r_hit = stock_contact::check(&s, &p, &hit_rapid, Options::default(), &NEVER).unwrap();
+    assert_eq!(r_hit.status, Status::Violation);
+    assert!(r_hit.findings[0].finding.witness.is_some());
+    assert!(r_hit.findings[0].obstruction_top_mm.is_some());
+
+    // Budget cap still exhausts cleanly on root-pruned moves.
+    let r_budget = stock_contact::check(
+        &s,
+        &p,
+        &clear_rapid,
+        Options {
+            max_nodes: 2,
+            ..Options::default()
+        },
+        &NEVER,
+    )
+    .unwrap();
+    assert_eq!(r_budget.status, Status::Uncertain);
+    assert!(r_budget.stats.work_exhausted);
+    assert!(r_budget.stats.unexamined_parts > 0);
+
+    // >1024 holder sections refusal stays consistent across repeated calls on one PreparedAssembly.
+    let mut huge = tool(CutterShape::Flat);
+    huge.holders.clear();
+    let mut z = huge.stickout_mm;
+    for _ in 0..1025 {
+        huge.holders.push(HolderSection {
+            z_min_mm: z,
+            z_max_mm: z + 0.02,
+            radius_min_mm: 2.,
+            radius_max_mm: 2.,
+        });
+        z += 0.02;
+    }
+    huge.gauge_length_mm = z;
+    let huge_prepared = huge.prepare().unwrap();
+    for _ in 0..2 {
+        assert!(
+            stock_contact::check(&s, &huge_prepared, &clear_rapid, Options::default(), &NEVER)
+                .unwrap_err()
+                .contains("1024 holder sections")
+        );
+    }
+}

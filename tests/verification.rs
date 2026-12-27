@@ -1884,3 +1884,216 @@ fn machine_travel_is_declared_once_and_gauge_line_travel_refuses_what_it_cannot_
     let m: MachineLimits = serde_json::from_str(json).unwrap();
     assert_eq!(serde_json::to_string(&m).unwrap(), json);
 }
+
+#[test]
+fn multi_clamp_aabb_pruning_preserves_grazing_corners_arcs_helices_and_budgets() {
+    // Concave L-shaped fixture whose AABB covers [0..10, 0..10] while [4..10, 4..10] is open.
+    let l_shape = Prism {
+        id: "l-fixture".into(),
+        role: BodyRole::Fixture,
+        representation: Representation::SolidPrism,
+        footprint: PlanarRegion {
+            version: 1,
+            units: "mm".into(),
+            name: "l-fixture".into(),
+            boundary_error_mm: 0.,
+            source: serde_json::Value::Null,
+            components: vec![Component {
+                outer: Boundary {
+                    vertices: vec![
+                        [0., 0., 0.],
+                        [10., 0., 0.],
+                        [10., 4., 0.],
+                        [4., 4., 0.],
+                        [4., 10., 0.],
+                        [0., 10., 0.],
+                    ],
+                },
+                holes: vec![],
+            }],
+        },
+        z_min_mm: 0.,
+        z_max_mm: 20.,
+        z_error_mm: 0.,
+    };
+    let clamps = vec![
+        body("clamp-sw", [-30., -30., -10., -10.], [0., 25.]),
+        body("clamp-se", [20., -30., 40., -10.], [0., 25.]),
+        body("clamp-nw", [-30., 20., -10., 40.], [0., 25.]),
+        body("clamp-ne", [20., 20., 40., 40.], [0., 25.]),
+        l_shape,
+    ];
+    let prepared_scene = scene(clamps).prepare(Options::default()).unwrap();
+    let prepared_tool = tool().prepare().unwrap(); // cutter R=1 (z 0..4), neck R=0.5 (4..6), shank R=1 (6..8), holder R=3..4 (8..20)
+
+    // 1. Long horizontal line strictly clear of all 5 fixtures in XY, overlapping all in Z.
+    let clear_line = line([-8., -5., 0.], [15., -5., 0.]);
+    let r = prepared_scene
+        .verify_motion(&prepared_tool, &clear_line, &NEVER)
+        .unwrap();
+    assert_eq!(r.status, Status::Clear, "{r:?}");
+    // Every (body, part) pair pruned at the root without extra piece_clear boundary tests.
+    // 4 rectangles (4 segs) + 1 L-shape (6 segs) = 22 segs/part * 4 parts = 88 boundary tests.
+    assert_eq!(r.stats.nodes, 5 * 4);
+    assert_eq!(r.stats.pruned_intervals, 5 * 4);
+    assert_eq!(r.stats.boundary_tests, 22 * 4);
+
+    // 2. Concave notch inside L-fixture's AABB: AABB does not prune, exact region proves Clear.
+    let in_notch = line([8.5, 8.5, 0.], [9.5, 8.5, 0.]);
+    let r_notch = prepared_scene
+        .verify_motion(&prepared_tool, &in_notch, &NEVER)
+        .unwrap();
+    assert_eq!(r_notch.status, Status::Clear, "{r_notch:?}");
+
+    // 3. Diagonal move whose whole-curve AABB overlaps clamp-se/clamp-nw, still strictly clear.
+    let diag = line([-5., -5., 0.], [15., 15., 0.]);
+    assert_eq!(
+        prepared_scene
+            .verify_motion(&prepared_tool, &diag, &NEVER)
+            .unwrap()
+            .status,
+        Status::Violation // passes through L-fixture [0..4, 0..4]
+    );
+    let diag_clear = line([8.5, 8.5, 0.], [15., 15., 0.]);
+    assert_eq!(
+        prepared_scene
+            .verify_motion(&prepared_tool, &diag_clear, &NEVER)
+            .unwrap()
+            .status,
+        Status::Clear
+    );
+
+    // 4. Corner grazing & rotated moves against rectangular clamp [0..2, 0..2] (Z 0..3).
+    // Only cutter (R=1) overlaps Z 0..3; neck/shank/holder are above Z=4.
+    let corner_scene = scene(vec![body("box", [0., 0., 2., 2.], [0., 3.])])
+        .prepare(Options::default())
+        .unwrap();
+    let inv_s2 = std::f64::consts::FRAC_1_SQRT_2;
+    // Exact corner tangency at distance R=1 from corner (2, 2): must NOT be Clear.
+    let tangent_corner = line(
+        [2. + inv_s2 - 0.5, 2. + inv_s2 + 0.5, 0.],
+        [2. + inv_s2 + 0.5, 2. + inv_s2 - 0.5, 0.],
+    );
+    assert_eq!(
+        corner_scene
+            .verify_motion(&prepared_tool, &tangent_corner, &NEVER)
+            .unwrap()
+            .status,
+        Status::Uncertain
+    );
+    // Slightly inside corner distance -> Violation with witness.
+    let hit_corner = line(
+        [2. + 0.99 * inv_s2 - 0.5, 2. + 0.99 * inv_s2 + 0.5, 0.],
+        [2. + 0.99 * inv_s2 + 0.5, 2. + 0.99 * inv_s2 - 0.5, 0.],
+    );
+    let r_hit = corner_scene
+        .verify_motion(&prepared_tool, &hit_corner, &NEVER)
+        .unwrap();
+    assert_eq!(r_hit.status, Status::Violation);
+    assert!(r_hit.findings[0].witness.is_some());
+    // Slightly outside corner distance -> Clear.
+    let clear_corner = line(
+        [2. + 1.005 * inv_s2 - 0.5, 2. + 1.005 * inv_s2 + 0.5, 0.],
+        [2. + 1.005 * inv_s2 + 0.5, 2. + 1.005 * inv_s2 - 0.5, 0.],
+    );
+    assert_eq!(
+        corner_scene
+            .verify_motion(&prepared_tool, &clear_corner, &NEVER)
+            .unwrap()
+            .status,
+        Status::Clear
+    );
+
+    // 5. XY arc and helix whose interior extremum grazes or clears a rectangular fixture.
+    let arc_clear = motion(Curve::Arc {
+        start: [5., 2., 0.],
+        end: [5., -2., 0.],
+        center: [5., 0., 0.],
+        plane: Plane::Xy,
+        sweep_rad: -PI, // sweeps right to X=7, away from box [0..2, 0..2]
+    });
+    assert_eq!(
+        corner_scene
+            .verify_motion(&prepared_tool, &arc_clear, &NEVER)
+            .unwrap()
+            .status,
+        Status::Clear
+    );
+    let arc_hit = motion(Curve::Arc {
+        start: [5., 2., 0.],
+        end: [5., -2., 0.],
+        center: [5., 0., 0.],
+        plane: Plane::Xy,
+        sweep_rad: PI, // sweeps left to X=3 (tangent with R=1 to X=2)
+    });
+    assert_eq!(
+        corner_scene
+            .verify_motion(&prepared_tool, &arc_hit, &NEVER)
+            .unwrap()
+            .status,
+        Status::Uncertain
+    );
+    let helix_hit = motion(Curve::Helix {
+        start: [4.5, 2., 0.],
+        end: [4.5, 2., 2.],
+        center: [4.5, 0., 0.],
+        plane: Plane::Xy,
+        sweep_rad: TAU, // sweeps left to X=2.5, cutter R=1 overlaps box [0..2, 0..2]
+    });
+    assert_eq!(
+        corner_scene
+            .verify_motion(&prepared_tool, &helix_hit, &NEVER)
+            .unwrap()
+            .status,
+        Status::Violation
+    );
+
+    // 6. Budget exhaustion and cancellation still fail closed even when all clamps are AABB-clear.
+    let low_budget = scene(vec![body("far", [100., 100., 110., 110.], [0., 20.])])
+        .prepare(Options {
+            max_nodes: 1,
+            ..Options::default()
+        })
+        .unwrap();
+    let r_budget = low_budget
+        .verify_motion(&prepared_tool, &line([-5., -5., 0.], [5., -5., 0.]), &NEVER)
+        .unwrap();
+    assert_eq!(r_budget.status, Status::Uncertain);
+    assert!(r_budget.stats.budget_exhausted);
+    assert!(r_budget.stats.unexamined_pairs > 0);
+    let polls = Cell::new(0);
+    let cancel_after_one = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 2
+    };
+    assert!(
+        prepared_scene
+            .verify_motion(&prepared_tool, &clear_line, &cancel_after_one)
+            .unwrap_err()
+            .contains("cancelled")
+    );
+
+    // 7. Cached >1024 holder-section refusal persists across repeated calls on one PreparedAssembly.
+    let mut huge = tool();
+    huge.holders.clear();
+    let mut z = huge.stickout_mm;
+    for _ in 0..1025 {
+        huge.holders.push(HolderSection {
+            z_min_mm: z,
+            z_max_mm: z + 0.02,
+            radius_min_mm: 3.,
+            radius_max_mm: 3.,
+        });
+        z += 0.02;
+    }
+    huge.gauge_length_mm = z;
+    let huge_prepared = huge.prepare().unwrap();
+    for _ in 0..2 {
+        assert!(
+            corner_scene
+                .verify_motion(&huge_prepared, &clear_corner, &NEVER)
+                .unwrap_err()
+                .contains("1024 holder sections")
+        );
+    }
+}

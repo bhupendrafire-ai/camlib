@@ -571,6 +571,8 @@ pub struct PreparedAssembly {
     parts: Vec<AssemblyPart>,
     /// One cylinder around all of `parts`.
     around: profile::Solid,
+    /// Cached verification sections, built once on first verification/stock-contact use.
+    verification_parts: std::sync::OnceLock<Result<Vec<crate::verification::Part>, String>>,
 }
 
 impl ToolAssembly {
@@ -660,6 +662,7 @@ impl ToolAssembly {
             indexable_noncutting,
             parts,
             around: profile::Solid::frustum([bounds[0], bounds[1]], [bounds[2]; 2]),
+            verification_parts: std::sync::OnceLock::new(),
         })
     }
     /// The parts that do not cut, tip upward.
@@ -721,6 +724,16 @@ impl ToolAssembly {
 impl PreparedAssembly {
     pub(crate) fn indexable_noncutting(&self) -> Option<&rotational::PreparedProfile> {
         self.indexable_noncutting.as_ref()
+    }
+    /// Cached verification sections for continuous scene and stock-contact checks.
+    pub(crate) fn verification_parts(&self) -> Result<&[crate::verification::Part], String> {
+        match self
+            .verification_parts
+            .get_or_init(|| crate::verification::build_parts(self))
+        {
+            Ok(parts) => Ok(parts.as_slice()),
+            Err(err) => Err(err.clone()),
+        }
     }
     /// The parts that do not cut as solids, tip upward, and one cylinder
     /// around them all.

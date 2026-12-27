@@ -3,7 +3,7 @@
 use crate::tool::ToolAssembly;
 use crate::{
     kinematics::PoseMove,
-    motion::{Motion, PreparedCurve, Vec3, WorkFrame},
+    motion::{Bounds3, Motion, PreparedCurve, Vec3, WorkFrame},
     planar::{
         Boundary, ConstructionOptions, PlanarRegion, PreparedRegion,
         segment_distance::{Piece, lower_distance},
@@ -308,6 +308,8 @@ struct Body {
     region: PreparedRegion,
     segments: u64,
     guard: f64,
+    xy_bounds: Option<[f64; 4]>,
+    xy_scale: f64,
     outer_circle: Option<([f64; 2], f64)>,
     hole_disks: Vec<([f64; 2], f64)>,
     /// The footprint's boundary segments with their boxes (#451).
@@ -688,6 +690,10 @@ impl Scene {
             } else {
                 Vec::new()
             };
+            let xy_bounds = region.bounds();
+            let xy_scale = xy_bounds.map_or(1., |rect| {
+                1. + rect[0].abs().max(rect[2].abs()) + rect[1].abs().max(rect[3].abs())
+            });
             let pieces = region
                 .boundary_pieces()
                 .into_iter()
@@ -702,6 +708,8 @@ impl Scene {
                     + summary.numerical_guard_mm
                     + body.z_error_mm
                     + options.tolerance_mm,
+                xy_bounds,
+                xy_scale,
                 outer_circle,
                 hole_disks,
             });
@@ -992,6 +1000,7 @@ impl Radius {
         }
     }
 }
+#[derive(Clone)]
 pub(crate) struct Part {
     pub(crate) kind: ToolPart,
     pub(crate) holder: Option<usize>,
@@ -1016,6 +1025,9 @@ impl Part {
     }
 }
 pub(crate) fn parts(tool: &PreparedAssembly) -> Result<Vec<Part>, String> {
+    Ok(tool.verification_parts()?.to_vec())
+}
+pub(crate) fn build_parts(tool: &PreparedAssembly) -> Result<Vec<Part>, String> {
     let t = tool.definition();
     if t.holders.len() > 1024 {
         return Err("verification tool exceeds 1024 holder sections".into());
@@ -1250,10 +1262,48 @@ fn piece_clear(body: &Body, piece: &Piece, distance: f64) -> bool {
     })
 }
 
+const MAX_SUBDIVISION_DEPTH: u8 = 48;
+
+/// Conservative binary64 outward guard for XY AABB separation tests between a
+/// body rectangle (with precomputed `body_xy_scale`) and a point or curve box.
+#[inline]
+fn xy_aabb_guard(body_xy_scale: f64, curve_xy_scale: f64) -> f64 {
+    64. * f64::EPSILON * (body_xy_scale + curve_xy_scale)
+}
+
+/// Sound XY AABB separation test: returns true only when the Euclidean distance
+/// between `rect` and `[lo, hi]` strictly exceeds `radius_with_guard + xy_guard`.
+/// Coordinates are bounded within ±1e6 mm, so when `dx <= need` and `dy <= need`,
+/// `dx * dx + dy * dy` cannot overflow binary64; scaling `need` up by `4 * EPS`
+/// absorbs rounding in the squaring comparison without calling `hypot`.
+#[inline]
+fn xy_boxes_separated(
+    rect: [f64; 4],
+    lo: [f64; 2],
+    hi: [f64; 2],
+    radius_with_guard: f64,
+    xy_guard: f64,
+) -> bool {
+    let dx = (rect[0] - hi[0]).max(lo[0] - rect[2]).max(0.);
+    let dy = (rect[1] - hi[1]).max(lo[1] - rect[3]).max(0.);
+    let need = radius_with_guard + xy_guard;
+    if dx > need || dy > need {
+        return true;
+    }
+    if dx > 0. && dy > 0. {
+        let strict = need * (1. + 4. * f64::EPSILON);
+        return dx * dx + dy * dy > strict * strict;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_body<C: CancelSignal>(
     body: &Body,
     part: &Part,
     path: &PreparedCurve,
+    bounds: Bounds3,
+    curve_xy_scale: f64,
     motion: &Motion,
     error: f64,
     wear: f64,
@@ -1273,22 +1323,69 @@ fn check_body<C: CancelSignal>(
     } else {
         b.z_max_mm
     };
-    let bounds = path.bounds();
-    let mut stack = vec![(0., 1., 0u8)];
-    let mut uncertain = None;
-    while let Some((a, z, depth)) = stack.pop() {
-        work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(stack.len() + 1);
-        if !work.charge(body.segments)? {
-            uncertain.get_or_insert(([a, z], true));
-            break;
-        }
-        // Independent whole-curve extrema avoid speed-based subdivision for a
-        // flat floor or a descent ending above the protected interior.
-        if bounds.min[2] + part.min - error > top + body.guard
-            || bounds.max[2] + part.max + error < b.z_min_mm - body.guard
-        {
+    work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(1);
+    if !work.charge(body.segments)? {
+        return Ok(Some(Finding {
+            status: Status::Uncertain,
+            kind: if b.role == BodyRole::Fixture {
+                FindingKind::FixtureContact
+            } else {
+                FindingKind::Gouge
+            },
+            object_id: b.id.clone(),
+            part: Some(part.kind),
+            holder_section: part.holder,
+            fraction_interval: [0., 1.],
+            witness: None,
+            detail: "Work budget exhausted; interval remains unchecked".into(),
+        }));
+    }
+    // Independent whole-curve Z extrema avoid subdivision for a flat floor or a
+    // descent ending above the protected interior.
+    if bounds.min[2] + part.min - error > top + body.guard
+        || bounds.max[2] + part.max + error < b.z_min_mm - body.guard
+    {
+        work.stats.pruned_intervals += 1;
+        return Ok(None);
+    }
+    // Whole-curve XY AABB separation for rectangular and polygonal bodies.
+    let xy_guard = xy_aabb_guard(body.xy_scale, curve_xy_scale);
+    if let Some(rect) = body.xy_bounds {
+        let lo_z = part.min.max(b.z_min_mm - bounds.max[2] - guard);
+        let hi_z = part.max.min(top - bounds.min[2] + guard);
+        if lo_z > hi_z {
             work.stats.pruned_intervals += 1;
-            continue;
+            return Ok(None);
+        }
+        let max_radius = part.radius.max_over(lo_z, hi_z) + wear;
+        if xy_boxes_separated(
+            rect,
+            [bounds.min[0], bounds.min[1]],
+            [bounds.max[0], bounds.max[1]],
+            max_radius + guard,
+            xy_guard,
+        ) {
+            work.stats.pruned_intervals += 1;
+            return Ok(None);
+        }
+    }
+    // Depth is bounded at MAX_SUBDIVISION_DEPTH (48), so DFS holds at most 49 entries.
+    let mut stack = [(0.0f64, 0.0f64, 0u8); MAX_SUBDIVISION_DEPTH as usize + 2];
+    stack[0] = (0., 1., 0);
+    let mut sp = 1usize;
+    let mut root_charged = true;
+    let mut uncertain = None;
+    while sp > 0 {
+        sp -= 1;
+        let (a, z, depth) = stack[sp];
+        if root_charged {
+            root_charged = false;
+        } else {
+            work.stats.max_stack_nodes = work.stats.max_stack_nodes.max(sp + 1);
+            if !work.charge(body.segments)? {
+                uncertain.get_or_insert(([a, z], true));
+                break;
+            }
         }
         let t = (a + z) / 2.;
         let p = path.position(t)?;
@@ -1301,12 +1398,24 @@ fn check_body<C: CancelSignal>(
         }
         let radius = part.radius.max_over(lo, hi) + wear;
         let hole = (part.inner_min(lo, hi) - wear).max(0.);
-        if hole > 0.
-            && let Some(rect) = body.region.bounds()
-        {
-            let dx = (rect[0] - p[0]).abs().max((rect[2] - p[0]).abs());
-            let dy = (rect[1] - p[1]).abs().max((rect[3] - p[1]).abs());
-            if dx.hypot(dy) + reach + body.guard < hole {
+        if let Some(rect) = body.xy_bounds {
+            if hole > 0. {
+                let dx = (rect[0] - p[0]).abs().max((rect[2] - p[0]).abs());
+                let dy = (rect[1] - p[1]).abs().max((rect[3] - p[1]).abs());
+                if dx.hypot(dy) + reach + body.guard < hole {
+                    work.stats.pruned_intervals += 1;
+                    continue;
+                }
+            }
+            if body.segments > 8
+                && xy_boxes_separated(
+                    rect,
+                    [p[0], p[1]],
+                    [p[0], p[1]],
+                    radius + reach + body.guard,
+                    xy_guard,
+                )
+            {
                 work.stats.pruned_intervals += 1;
                 continue;
             }
@@ -1421,12 +1530,16 @@ fn check_body<C: CancelSignal>(
                 }));
             }
         }
-        if depth == 48 || path.length_mm() * (z - a) <= work.options.spatial_resolution_mm {
+        if depth == MAX_SUBDIVISION_DEPTH
+            || sp + 2 > stack.len()
+            || path.length_mm() * (z - a) <= work.options.spatial_resolution_mm
+        {
             // Undecided at the resolution; the search goes on for a witness.
             uncertain.get_or_insert(([a, z], false));
         } else {
-            stack.push((t, z, depth + 1));
-            stack.push((a, t, depth + 1));
+            stack[sp] = (t, z, depth + 1);
+            stack[sp + 1] = (a, t, depth + 1);
+            sp += 2;
         }
     }
     Ok(uncertain.map(|(span, exhausted)| Finding {
@@ -1531,17 +1644,36 @@ fn check_body_pose<C: CancelSignal>(
         let at: Vec3 = std::array::from_fn(|k| middle.tip[k] + h * middle.axis[k]);
         let radius = part.radius.max_over(h0, h1);
         let tilt = middle.axis[0].hypot(middle.axis[1]).min(1.) + piece.axis_error_rad;
+        let above = (at[2] - top).max(b.z_min_mm - at[2]).max(0.);
+        if above > radius * tilt.min(1.) + slack {
+            work.stats.pruned_intervals += 1;
+            continue;
+        }
+        if let Some(rect) = body.xy_bounds {
+            let dx = (rect[0] - at[0]).max(at[0] - rect[2]).max(0.);
+            let dy = (rect[1] - at[1]).max(at[1] - rect[3]).max(0.);
+            let need = radius + slack + xy_aabb_guard(body.xy_scale, at[0].abs() + at[1].abs());
+            if dx > need || dy > need {
+                work.stats.pruned_intervals += 1;
+                continue;
+            }
+            let strict = need * (1. + 4. * f64::EPSILON);
+            if (dx > 0. && dy > 0. && dx * dx + dy * dy > strict * strict)
+                || (above > 0.
+                    && (dx > 0. || dy > 0.)
+                    && dx * dx + dy * dy + above * above > strict * strict)
+            {
+                work.stats.pruned_intervals += 1;
+                continue;
+            }
+        }
         let inside = body
             .region
             .query([at[0], at[1]])?
             .signed_clearance_mm
             .ok_or("empty verification body")?;
         let across = (-inside).max(0.);
-        let above = (at[2] - top).max(b.z_min_mm - at[2]).max(0.);
-        if above > radius * tilt.min(1.) + slack
-            || across > radius + slack
-            || across.hypot(above) > radius + slack
-        {
+        if across > radius + slack || across.hypot(above) > radius + slack {
             work.stats.pruned_intervals += 1;
             continue;
         }
@@ -1847,9 +1979,9 @@ impl PreparedScene {
             ));
         }
         let error = path_error(motion, self.options.tolerance_mm);
-        let parts = parts(tool)?;
+        let parts = tool.verification_parts()?;
         'bodies: for body in &self.bodies {
-            for part in &parts {
+            for part in parts {
                 let found = check_body_pose(body, part, motion, pose, error, &mut work)?;
                 work.stats.pairs_checked += 1;
                 findings.extend(found);
@@ -1946,6 +2078,9 @@ impl PreparedScene {
             );
         }
         let path = motion.curve.prepare(self.options.tolerance_mm)?;
+        let bounds = path.bounds();
+        let curve_xy_scale = bounds.min[0].abs().max(bounds.max[0].abs())
+            + bounds.min[1].abs().max(bounds.max[1].abs());
         let error = path_error(motion, self.options.tolerance_mm);
         let travel = match &self.definition.machine {
             Some(m) => Some(m.tip_travel(tool.definition())?),
@@ -1954,10 +2089,16 @@ impl PreparedScene {
         // Where a probing move expects its contact, the stylus (or the
         // measured cutter) may touch whatever it measures; the other parts
         // stay checked.
-        let parts = parts(tool)?
-            .into_iter()
-            .filter(|p| p.kind != ToolPart::Cutter || !motion.kind.expects_contact())
-            .collect::<Vec<_>>();
+        let all_parts = tool.verification_parts()?;
+        let skip_cutter = motion.kind.expects_contact();
+        let active_parts = if skip_cutter {
+            all_parts
+                .iter()
+                .filter(|p| p.kind != ToolPart::Cutter)
+                .count()
+        } else {
+            all_parts.len()
+        };
         let mut work = Work {
             stats: Stats::default(),
             options: self.options,
@@ -2046,12 +2187,25 @@ impl PreparedScene {
             }
         }
         'bodies: for body in &self.bodies {
-            for part in &parts {
+            for part in all_parts {
+                if skip_cutter && part.kind == ToolPart::Cutter {
+                    continue;
+                }
                 if findings.len() == self.options.max_findings {
                     work.stats.findings_truncated = true;
                     break 'bodies;
                 }
-                let finding = check_body(body, part, &path, motion, error, wear, &mut work)?;
+                let finding = check_body(
+                    body,
+                    part,
+                    &path,
+                    bounds,
+                    curve_xy_scale,
+                    motion,
+                    error,
+                    wear,
+                    &mut work,
+                )?;
                 work.stats.pairs_checked += 1;
                 if let Some(f) = finding {
                     findings.push(f);
@@ -2073,7 +2227,7 @@ impl PreparedScene {
             work.stats.pairs_checked += 1;
         }
         let total =
-            self.bodies.len() * parts.len() + usize::from(self.definition.machine.is_some());
+            self.bodies.len() * active_parts + usize::from(self.definition.machine.is_some());
         work.stats.unexamined_pairs = total - work.stats.pairs_checked;
         let status = if findings.iter().any(|f| f.status == Status::Violation) {
             Status::Violation

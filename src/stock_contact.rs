@@ -346,6 +346,9 @@ impl<C: CancelSignal> Search<'_, C> {
         Some(result)
     }
     fn bounds(&self, span: [f64; 2]) -> Result<Bounds3, String> {
+        if span == [0., 1.] {
+            return Ok(self.path.bounds());
+        }
         let p = self.path.position((span[0] + span[1]) / 2.)?;
         let reach = self.path.length_mm() * (span[1] - span[0]) / 2.;
         let global = self.path.bounds();
@@ -637,15 +640,20 @@ impl<C: CancelSignal> Search<'_, C> {
     }
     fn part(&mut self, part: &Part) -> Result<Option<ContactFinding>, String> {
         let root = &self.index.nodes[0];
-        let mut stack = vec![Task {
+        let root_task = Task {
             rect: root.rect,
             node: 0,
             span: [0., 1.],
             depth: 0,
-        }];
+        };
+        let mut stack: Vec<Task> = Vec::new();
         let mut uncertain = None;
         let mut history_checked = false;
-        while let Some(task) = stack.pop() {
+        let mut next = Some(root_task);
+        while let Some(task) = match next.take() {
+            Some(t) => Some(t),
+            None => stack.pop(),
+        } {
             self.stats.max_stack_nodes = self.stats.max_stack_nodes.max(stack.len() + 1);
             if !self.charge()? {
                 uncertain.get_or_insert(self.finding(
@@ -853,11 +861,16 @@ pub(crate) fn check_digested(
         .ok_or("enable stock contact queries before checking")?;
     let path = motion.curve.prepare(options.tolerance_mm)?;
     let guard = verification::path_error(motion, options.tolerance_mm);
-    let parts = verification::parts(tool)?;
-    let selected = parts
-        .iter()
-        .filter(|p| p.kind != ToolPart::Cutter || checks_cutter(motion.kind))
-        .collect::<Vec<_>>();
+    let all_parts = tool.verification_parts()?;
+    let check_cutter = checks_cutter(motion.kind);
+    let selected_count = if check_cutter {
+        all_parts.len()
+    } else {
+        all_parts
+            .iter()
+            .filter(|p| p.kind != ToolPart::Cutter)
+            .count()
+    };
     let mut s = Search {
         stock,
         index,
@@ -900,7 +913,10 @@ pub(crate) fn check_digested(
         .map_or(cutter.diameter_mm, |n| n.diameter_mm)
         / 2.;
     let mut findings = Vec::new();
-    for part in &selected {
+    for part in all_parts {
+        if !check_cutter && part.kind == ToolPart::Cutter {
+            continue;
+        }
         if findings.len() == options.max_findings {
             s.stats.findings_truncated = true;
             break;
@@ -934,7 +950,7 @@ pub(crate) fn check_digested(
     if cancel.is_cancelled() {
         return Err("stock contact cancelled; no report published".into());
     }
-    s.stats.unexamined_parts = selected.len() - s.stats.parts_examined;
+    s.stats.unexamined_parts = selected_count - s.stats.parts_examined;
     let status = if findings
         .iter()
         .any(|f| f.finding.status == Status::Violation)
