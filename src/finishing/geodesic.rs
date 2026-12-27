@@ -210,6 +210,166 @@ const TOUCH: f64 = 1e-5;
 /// and 152 s with the fan as given.
 const FLAT_SIZE_STEPOVERS: f64 = 8.;
 
+/// Maximum number of flat 2D CSR cells before falling back to a sparse `HashMap`.
+const BUCKET_CSR_MAX_CELLS: u128 = 4_000_000;
+
+/// XY spatial bucket grid of drive triangles, stored as a flat 2D CSR array
+/// when its cell count fits within a bounded grid, falling back to a sparse
+/// `HashMap` otherwise.
+enum Buckets {
+    Empty,
+    Csr {
+        origin: (i64, i64),
+        nx: usize,
+        ny: usize,
+        offsets: Vec<u32>,
+        entries: Vec<u32>,
+    },
+    Map(HashMap<(i64, i64), Vec<u32>>),
+}
+
+impl Buckets {
+    fn build(
+        t_len: usize,
+        mut tri_range: impl FnMut(usize) -> ((i64, i64), (i64, i64)),
+        max_csr_cells: u128,
+    ) -> Result<Self, String> {
+        if t_len == 0 {
+            return Ok(Self::Empty);
+        }
+        let mut min_x = i64::MAX;
+        let mut min_y = i64::MAX;
+        let mut max_x = i64::MIN;
+        let mut max_y = i64::MIN;
+        let mut total_entries = 0u128;
+        for i in 0..t_len {
+            let (a, b) = tri_range(i);
+            min_x = min_x.min(a.0);
+            min_y = min_y.min(a.1);
+            max_x = max_x.max(b.0);
+            max_y = max_y.max(b.1);
+            let w = (b.0 as i128 - a.0 as i128 + 1).max(0) as u128;
+            let h = (b.1 as i128 - a.1 as i128 + 1).max(0) as u128;
+            total_entries = total_entries.saturating_add(w.saturating_mul(h));
+        }
+        let span_x = (max_x as i128 - min_x as i128 + 1).max(0) as u128;
+        let span_y = (max_y as i128 - min_y as i128 + 1).max(0) as u128;
+        let cells = span_x.saturating_mul(span_y);
+        let csr_limit = ((t_len as u128).saturating_mul(4))
+            .max(4096)
+            .min(max_csr_cells);
+        if cells > 0 && cells <= csr_limit && total_entries <= u32::MAX as u128 {
+            let nx = span_x as usize;
+            let ny = span_y as usize;
+            let cell_count = cells as usize;
+            // offsets (cells + 1), cursor (cells), and entries (total_entries).
+            crate::resources::check_memory(
+                (cells.saturating_mul(2) + 1 + total_entries).saturating_mul(4),
+                "geodesic spatial bucket grid",
+            )?;
+            let mut offsets = vec![0u32; cell_count + 1];
+            for i in 0..t_len {
+                let (a, b) = tri_range(i);
+                let x0 = (a.0 - min_x) as usize;
+                let x1 = (b.0 - min_x) as usize;
+                let y0 = (a.1 - min_y) as usize;
+                let y1 = (b.1 - min_y) as usize;
+                for y in y0..=y1 {
+                    let row = y * nx;
+                    for x in x0..=x1 {
+                        offsets[row + x + 1] += 1;
+                    }
+                }
+            }
+            for k in 0..cell_count {
+                offsets[k + 1] += offsets[k];
+            }
+            let mut cursor = offsets[..cell_count].to_vec();
+            let mut entries = vec![0u32; total_entries as usize];
+            for i in 0..t_len {
+                let (a, b) = tri_range(i);
+                let x0 = (a.0 - min_x) as usize;
+                let x1 = (b.0 - min_x) as usize;
+                let y0 = (a.1 - min_y) as usize;
+                let y1 = (b.1 - min_y) as usize;
+                for y in y0..=y1 {
+                    let row = y * nx;
+                    for x in x0..=x1 {
+                        let idx = row + x;
+                        let pos = cursor[idx] as usize;
+                        entries[pos] = i as u32;
+                        cursor[idx] = (pos + 1) as u32;
+                    }
+                }
+            }
+            Ok(Self::Csr {
+                origin: (min_x, min_y),
+                nx,
+                ny,
+                offsets,
+                entries,
+            })
+        } else {
+            // Fallback sparse map: account for entries plus conservative per-entry overhead.
+            crate::resources::check_memory(
+                total_entries.saturating_mul(8),
+                "geodesic spatial bucket map",
+            )?;
+            let mut map: HashMap<(i64, i64), Vec<u32>> = HashMap::new();
+            for i in 0..t_len {
+                let (a, b) = tri_range(i);
+                for x in a.0..=b.0 {
+                    for y in a.1..=b.1 {
+                        map.entry((x, y)).or_default().push(i as u32);
+                    }
+                }
+            }
+            Ok(Self::Map(map))
+        }
+    }
+
+    #[inline]
+    fn get(&self, (x, y): (i64, i64)) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::Csr {
+                origin,
+                nx,
+                ny,
+                offsets,
+                entries,
+            } => match (x.checked_sub(origin.0), y.checked_sub(origin.1)) {
+                (Some(dx), Some(dy)) if dx >= 0 && dy >= 0 => {
+                    let (ux, uy) = (dx as usize, dy as usize);
+                    if ux < *nx && uy < *ny {
+                        let idx = uy * *nx + ux;
+                        &entries[offsets[idx] as usize..offsets[idx + 1] as usize]
+                    } else {
+                        &[]
+                    }
+                }
+                _ => &[],
+            },
+            Self::Map(map) => map.get(&(x, y)).map_or(&[], Vec::as_slice),
+        }
+    }
+
+    #[inline]
+    fn clamp_range(&self, a: (i64, i64), b: (i64, i64)) -> Option<((i64, i64), (i64, i64))> {
+        match self {
+            Self::Empty => None,
+            Self::Csr { origin, nx, ny, .. } => {
+                let lo_x = a.0.max(origin.0);
+                let lo_y = a.1.max(origin.1);
+                let hi_x = b.0.min(origin.0 + (*nx as i64) - 1);
+                let hi_y = b.1.min(origin.1 + (*ny as i64) - 1);
+                (lo_x <= hi_x && lo_y <= hi_y).then_some(((lo_x, lo_y), (hi_x, hi_y)))
+            }
+            Self::Map(_) => (a.0 <= b.0 && a.1 <= b.1).then_some((a, b)),
+        }
+    }
+}
+
 /// The drive surface: welded, bisected, with per-vertex triangle lists and
 /// its edge topology.
 struct Drive {
@@ -234,7 +394,7 @@ struct Drive {
     /// XY buckets of triangles, for locating points.
     cell: f64,
     origin: [f64; 2],
-    buckets: HashMap<(i64, i64), Vec<u32>>,
+    buckets: Buckets,
     topo: Topology,
     /// Flat fans triangulated again (`remesh::flats`).
     flats: remesh::Remeshed,
@@ -386,17 +546,17 @@ impl Drive {
             boundary,
             cell: 1.,
             origin: [0., 0.],
-            buckets: HashMap::new(),
+            buckets: Buckets::Empty,
             topo: Topology::default(),
             flats,
         };
-        drive.index();
+        drive.index()?;
         drive.topo = Topology::new(&drive.v, &drive.t, &drive.boundary)?;
         drive.corner_normals = drive.corner_normals();
         Ok(drive)
     }
 
-    fn index(&mut self) {
+    fn index(&mut self) -> Result<(), String> {
         self.n = self
             .t
             .iter()
@@ -423,17 +583,27 @@ impl Drive {
         self.origin = lo;
         self.cell =
             ((hi[0] - lo[0]).max(hi[1] - lo[1]) / (self.t.len() as f64).sqrt().max(1.)).max(1e-6);
-        for i in 0..self.t.len() {
-            let ps = self.t[i].map(|k| self.v[k as usize]);
-            let lo = [0, 1].map(|k| ps.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
-            let hi = [0, 1].map(|k| ps.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
-            let (a, b) = (self.key(lo[0], lo[1]), self.key(hi[0], hi[1]));
-            for x in a.0..=b.0 {
-                for y in a.1..=b.1 {
-                    self.buckets.entry((x, y)).or_default().push(i as u32);
-                }
-            }
-        }
+        let origin = self.origin;
+        let cell = self.cell;
+        let v = &self.v;
+        let t = &self.t;
+        self.buckets = Buckets::build(
+            t.len(),
+            |i| {
+                let ps = t[i].map(|k| v[k as usize]);
+                let lo = [0, 1].map(|k| ps.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
+                let hi = [0, 1].map(|k| ps.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
+                let key = |x: f64, y: f64| {
+                    (
+                        ((x - origin[0]) / cell).floor() as i64,
+                        ((y - origin[1]) / cell).floor() as i64,
+                    )
+                };
+                (key(lo[0], lo[1]), key(hi[0], hi[1]))
+            },
+            BUCKET_CSR_MAX_CELLS,
+        )?;
+        Ok(())
     }
 
     fn key(&self, x: f64, y: f64) -> (i64, i64) {
@@ -458,7 +628,7 @@ impl Drive {
     }
 
     fn candidates(&self, x: f64, y: f64) -> &[u32] {
-        self.buckets.get(&self.key(x, y)).map_or(&[], Vec::as_slice)
+        self.buckets.get(self.key(x, y))
     }
 
     fn point(&self, ti: u32, l: [f64; 3]) -> Vec3 {
@@ -588,17 +758,20 @@ impl Drive {
         // Every cell the tolerance reaches: a triangle within `tol` may be
         // filed only in a neighbouring cell (its plan box ends at the cell
         // border, or at the mesh's edge with `p` just outside by rounding).
-        let (lo, hi) = (
+        let (lo, hi) = self.buckets.clamp_range(
             self.key(p[0] - tol, p[1] - tol),
             self.key(p[0] + tol, p[1] + tol),
-        );
-        let cells = (lo.0..=hi.0).flat_map(|x| (lo.1..=hi.1).map(move |y| (x, y)));
-        for &ti in cells.flat_map(|k| self.buckets.get(&k).map_or(&[][..], Vec::as_slice)) {
-            let [a, b, c] = self.t[ti as usize].map(|k| self.v[k as usize]);
-            let q = closest_on_triangle(p, a, b, c);
-            let d = norm(sub(q, p));
-            if d <= tol && best.is_none_or(|x| d < x.0 || (d == x.0 && ti < x.1)) {
-                best = Some((d, ti, q));
+        )?;
+        for x in lo.0..=hi.0 {
+            for y in lo.1..=hi.1 {
+                for &ti in self.buckets.get((x, y)) {
+                    let [a, b, c] = self.t[ti as usize].map(|k| self.v[k as usize]);
+                    let q = closest_on_triangle(p, a, b, c);
+                    let d = norm(sub(q, p));
+                    if d <= tol && best.is_none_or(|x| d < x.0 || (d == x.0 && ti < x.1)) {
+                        best = Some((d, ti, q));
+                    }
+                }
             }
         }
         best.map(|(_, ti, q)| {
@@ -632,11 +805,16 @@ impl Drive {
 
     /// The triangles within distance `r` of `c`, sorted.
     fn within(&self, c: Vec3, r: f64) -> Vec<u32> {
-        let (a, b) = (self.key(c[0] - r, c[1] - r), self.key(c[0] + r, c[1] + r));
+        let Some((a, b)) = self
+            .buckets
+            .clamp_range(self.key(c[0] - r, c[1] - r), self.key(c[0] + r, c[1] + r))
+        else {
+            return vec![];
+        };
         let mut out = vec![];
         for x in a.0..=b.0 {
             for y in a.1..=b.1 {
-                for &ti in self.buckets.get(&(x, y)).map_or(&[][..], Vec::as_slice) {
+                for &ti in self.buckets.get((x, y)) {
                     let [p, q, s] = self.t[ti as usize].map(|k| self.v[k as usize]);
                     if norm(sub(closest_on_triangle(c, p, q, s), c)) <= r {
                         out.push(ti);
@@ -662,22 +840,27 @@ impl Drive {
     /// vertex there becomes dozens of sources of the verification's
     /// distance field (#599).
     fn touching(&self, c: Vec3, r: f64, tol: f64) -> Vec<(u32, Vec3)> {
-        let (a, b) = (self.key(c[0] - r, c[1] - r), self.key(c[0] + r, c[1] + r));
-        let mut seen = std::collections::HashSet::new();
-        let mut near: Vec<(f64, u32, Vec3)> = vec![];
+        let Some((a, b)) = self
+            .buckets
+            .clamp_range(self.key(c[0] - r, c[1] - r), self.key(c[0] + r, c[1] + r))
+        else {
+            return vec![];
+        };
+        let mut tris: Vec<u32> = vec![];
         for x in a.0..=b.0 {
             for y in a.1..=b.1 {
-                for &ti in self.buckets.get(&(x, y)).map_or(&[][..], Vec::as_slice) {
-                    if !seen.insert(ti) {
-                        continue;
-                    }
-                    let [p, q, s] = self.t[ti as usize].map(|k| self.v[k as usize]);
-                    let at = closest_on_triangle(c, p, q, s);
-                    let d = norm(sub(at, c));
-                    if d <= r + tol {
-                        near.push((d, ti, at));
-                    }
-                }
+                tris.extend_from_slice(self.buckets.get((x, y)));
+            }
+        }
+        tris.sort_unstable();
+        tris.dedup();
+        let mut near: Vec<(f64, u32, Vec3)> = vec![];
+        for ti in tris {
+            let [p, q, s] = self.t[ti as usize].map(|k| self.v[k as usize]);
+            let at = closest_on_triangle(c, p, q, s);
+            let d = norm(sub(at, c));
+            if d <= r + tol {
+                near.push((d, ti, at));
             }
         }
         near.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
@@ -1391,13 +1574,15 @@ fn level_peaks(
                 if f % 1024 == 0 && signal.is_cancelled() {
                     return Err("geodesic planning cancelled".into());
                 }
-                let lb = edges
-                    .iter()
-                    .map(|&e| emax[e as usize])
-                    .fold(f64::NEG_INFINITY, f64::max);
+                let edge_max = edges.map(|e| emax[e as usize]);
+                let lb = edge_max.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                 let k = ((lb / stepover - offset).floor() + 1.).max(0.);
                 let next = (offset + k) * stepover;
-                out.push(field.face_peaks_above(f as u32, (next - 1e-9 * (1. + next)).min(top)));
+                out.push(field.face_peaks_above_with_edges(
+                    f as u32,
+                    (next - 1e-9 * (1. + next)).min(top),
+                    edge_max,
+                ));
             }
             Ok(out)
         },
@@ -1529,9 +1714,44 @@ fn fill(
     // within the target stays so: only faces still above are searched.
     let mut maxima: Vec<(f64, Vec3)> = vec![(f64::INFINITY, [0.; 3]); nf];
     let mut open: Vec<usize> = (0..nf).collect();
+    let mut edge_seen = vec![0u32; topo.edges.len()];
+    let mut active_edges: Vec<u32> = Vec::with_capacity(topo.edges.len());
+    let mut edge_maxima = vec![(f64::NEG_INFINITY, 0.); topo.edges.len()];
     let timing = trace::on();
     for round in 0..256 {
         let t0 = std::time::Instant::now();
+        let mark_id = (round + 1) as u32;
+        active_edges.clear();
+        for &f in &open {
+            for &e in &topo.tri_edges[f] {
+                if edge_seen[e as usize] != mark_id {
+                    edge_seen[e as usize] = mark_id;
+                    active_edges.push(e);
+                }
+            }
+        }
+        let edge_chunks = (active_edges.len() / 256).clamp(1, 4 * workers);
+        let computed_edges = crate::roughing::parallel::ordered(
+            edge_chunks,
+            workers,
+            cancel,
+            |c, signal| {
+                let first = c * active_edges.len() / edge_chunks;
+                let end = (c + 1) * active_edges.len() / edge_chunks;
+                let mut out = Vec::with_capacity(end - first);
+                for (i, &e) in active_edges[first..end].iter().enumerate() {
+                    if i % 256 == 0 && signal.is_cancelled() {
+                        return Err("geodesic planning cancelled".into());
+                    }
+                    out.push((e, near.edge_argmax(e)));
+                }
+                Ok(out)
+            },
+            |_| Ok(()),
+        )?;
+        for (e, val) in computed_edges.into_iter().flatten() {
+            edge_maxima[e as usize] = val;
+        }
         let chunks = (open.len() / 64).clamp(1, 4 * workers);
         let found = crate::roughing::parallel::ordered(
             chunks,
@@ -1544,8 +1764,10 @@ fn fill(
                         return Err("geodesic planning cancelled".into());
                     }
                     let tf = std::time::Instant::now();
-                    let peaks = near.face_peaks_above(f as u32, target);
-                    let m = near.face_max(f as u32, &peaks);
+                    let argmax = topo.tri_edges[f].map(|e| edge_maxima[e as usize]);
+                    let peaks =
+                        near.face_peaks_above_with_edges(f as u32, target, argmax.map(|x| x.0));
+                    let m = near.face_max_with_edges(f as u32, argmax, &peaks);
                     if timing && tf.elapsed().as_millis() > 200 {
                         let tri = drive.t[f].map(|k| drive.v[k as usize]);
                         trace::line(|| {
@@ -2080,9 +2302,29 @@ fn plan<'a>(
     // peaks).
     let topo = &drive.topo;
     let nf = drive.t.len();
-    let emax: Vec<f64> = (0..topo.edges.len() as u32)
-        .map(|e| field.edge_max(e))
-        .collect();
+    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let ne = topo.edges.len();
+    let edge_chunks = (ne / 512).clamp(1, 256);
+    let emax: Vec<f64> = crate::roughing::parallel::ordered(
+        edge_chunks,
+        workers,
+        cancel,
+        |c, signal| {
+            let (first, end) = (c * ne / edge_chunks, (c + 1) * ne / edge_chunks);
+            let mut out = Vec::with_capacity(end - first);
+            for (i, e) in (first..end).enumerate() {
+                if i % 256 == 0 && signal.is_cancelled() {
+                    return Err("geodesic planning cancelled".into());
+                }
+                out.push(field.edge_max(e as u32));
+            }
+            Ok(out)
+        },
+        |_| Ok(()),
+    )?
+    .into_iter()
+    .flatten()
+    .collect();
     let (mut lo_f, mut hi_f) = (vec![0.; nf], vec![0.; nf]);
     let mut gmax = 0f64;
     for f in 0..nf {
@@ -2099,7 +2341,6 @@ fn plan<'a>(
             gmax = gmax.max(emax[e as usize]);
         }
     }
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
     // Interior peaks: the field can rise inside a face above its edges.
     let peaks = level_peaks(drive, &field, &emax, stepover, offset, gmax, cancel)?;
     mark(&mut clock, "emax+peaks");
@@ -2319,6 +2560,7 @@ pub(crate) fn passes(
         |i, signal| {
             let stop = || signal.is_cancelled();
             let mut w = SurfaceWork::default();
+            let mut near = None;
             let (_, _, level, path) = &contact_passes[i];
             // The contacts with a vertex repeated for each position of
             // a corner's arc, and the positions.
@@ -2332,12 +2574,12 @@ pub(crate) fn passes(
                     out.push(out[0]);
                     break;
                 }
-                for (cc, fit) in solver.vertex(path, i, *level, &mut w, &stop)? {
+                for (cc, fit) in solver.vertex(path, i, *level, &mut near, &mut w, &stop)? {
                     contacts.push((cc, nrm));
                     out.push(fit);
                 }
             }
-            let (cut, bridged) = solver.trim(&contacts, &out, *level, &mut w, &stop)?;
+            let (cut, bridged) = solver.trim(&contacts, &out, *level, &mut near, &mut w, &stop)?;
             Ok((out, cut, bridged, w))
         },
         |_| Ok(()),
@@ -3620,13 +3862,14 @@ impl Solver<'_> {
         &self,
         cc: Vec3,
         level: f64,
+        near: &mut Option<usize>,
         w: &mut SurfaceWork,
         stop: &impl CancelSignal,
     ) -> Result<([f64; 2], Fit), String> {
         let Some((f, _)) = self.drive.locate(cc, 1e-6 + self.tol) else {
             return Ok(([cc[0], cc[1]], Fit::Unreachable));
         };
-        self.place(cc, self.drive.smooth_normal(f, cc), level, w, stop)
+        self.place(cc, self.drive.smooth_normal(f, cc), level, near, w, stop)
     }
 
     /// The cutter position touching `cc` with the surface normal `n`
@@ -3636,12 +3879,14 @@ impl Solver<'_> {
         cc: Vec3,
         n: Vec3,
         level: f64,
+        near: &mut Option<usize>,
         w: &mut SurfaceWork,
         stop: &impl CancelSignal,
     ) -> Result<([f64; 2], Fit), String> {
         let r = self.r;
         let xy = [cc[0] + r * n[0], cc[1] + r * n[1]];
-        let c = self.surface.contact(xy, r, w, stop)?;
+        let c = self.surface.contact_near(xy, r, *near, w, stop)?;
+        *near = c.facet().or(*near);
         let d2 = (xy[0] - cc[0]).powi(2) + (xy[1] - cc[1]).powi(2);
         let touching = cc[2] + (r * r - d2).max(0.).sqrt();
         if c.on_base() || c.center_z > touching + self.tol {
@@ -3692,6 +3937,7 @@ impl Solver<'_> {
         path: &ContactPath,
         i: usize,
         level: f64,
+        near: &mut Option<usize>,
         w: &mut SurfaceWork,
         stop: &impl CancelSignal,
     ) -> Result<Vec<Placed>, String> {
@@ -3771,7 +4017,7 @@ impl Solver<'_> {
                     let t = j as f64 / k as f64;
                     let (sa, sb) = (metallic::sin((1. - t) * angle), metallic::sin(t * angle));
                     let m = scale(axpy(scale(na, sa), sb, nb), 1. / metallic::sin(angle));
-                    out.push((cc, self.place(cc, m, level, w, stop)?));
+                    out.push((cc, self.place(cc, m, level, near, w, stop)?));
                 }
                 return Ok(out);
             }
@@ -3781,11 +4027,11 @@ impl Solver<'_> {
                 let m = axpy(na, 1., nb);
                 return Ok(vec![(
                     cc,
-                    self.place(cc, scale(m, 1. / norm(m)), level, w, stop)?,
+                    self.place(cc, scale(m, 1. / norm(m)), level, near, w, stop)?,
                 )]);
             }
         }
-        Ok(vec![(cc, self.solve(cc, level, w, stop)?)])
+        Ok(vec![(cc, self.solve(cc, level, near, w, stop)?)])
     }
 
     /// The cutter path of one pass without its unreachable vertices. Where
@@ -3809,6 +4055,7 @@ impl Solver<'_> {
         path: &ContactPath,
         out: &[([f64; 2], Fit)],
         level: f64,
+        near: &mut Option<usize>,
         w: &mut SurfaceWork,
         stop: &impl CancelSignal,
     ) -> Result<Pieces, String> {
@@ -3829,7 +4076,11 @@ impl Solver<'_> {
             (0..n).collect()
         };
         // The last reachable point from contact a (reachable) towards b.
-        let edge = |a: usize, b: usize, w: &mut SurfaceWork| -> Result<([f64; 2], Fit), String> {
+        let edge = |a: usize,
+                    b: usize,
+                    near: &mut Option<usize>,
+                    w: &mut SurfaceWork|
+         -> Result<([f64; 2], Fit), String> {
             let (pa, pb) = (path[a].0, path[b].0);
             let len = norm(sub(pb, pa));
             let (mut lo, mut hi, mut best) = (0., 1., out[a]);
@@ -3844,7 +4095,7 @@ impl Solver<'_> {
                     }
                     None => q,
                 };
-                let fit = self.solve(q, level, w, stop)?;
+                let fit = self.solve(q, level, near, w, stop)?;
                 if fit.1 == Fit::Unreachable {
                     hi = t;
                 } else {
@@ -3869,7 +4120,7 @@ impl Solver<'_> {
                 e += 1;
             }
             let before = if j > 0 {
-                Some(edge(order[j - 1], i, w)?)
+                Some(edge(order[j - 1], i, near, w)?)
             } else {
                 None
             };
@@ -3877,7 +4128,7 @@ impl Solver<'_> {
                 pieces.last_mut().unwrap().push(b);
             }
             if e < order.len() {
-                let after = edge(order[e], order[e - 1], w)?;
+                let after = edge(order[e], order[e - 1], near, w)?;
                 match before {
                     Some(b)
                         if metallic::hypot(b.0[0] - after.0[0], b.0[1] - after.0[1])
@@ -3946,13 +4197,15 @@ impl Checked<'_> {
             |i, signal| {
                 let stop = || signal.is_cancelled();
                 let mut w = SurfaceWork::default();
+                let mut near = None;
                 let mut out: Vec<(Set, bool)> = Vec::with_capacity(fits[i].2.len());
                 for &(xy, fit) in &fits[i].2 {
                     if fit == Fit::Unreachable {
                         out.push((None, true));
                         continue;
                     }
-                    let c = self.surface.contact(xy, r, &mut w, &stop)?;
+                    let c = self.surface.contact_near(xy, r, near, &mut w, &stop)?;
+                    near = c.facet().or(near);
                     if c.on_base() {
                         out.push((None, false));
                         continue;
@@ -4965,5 +5218,93 @@ mod tests {
         assert!(Drive::build(&sliver_mesh(0.1, 1e-3), &never).is_ok());
         // Facing up, the sliver is part of the drive surface.
         assert!(Drive::build(&sliver_mesh(1e-3, -1e-3), &never).is_ok());
+    }
+
+    #[test]
+    fn csr_buckets_match_hashmap_fallback_and_respect_memory_budget() {
+        let never = AtomicBool::new(false);
+        let mut tris = Vec::new();
+        let n = 8usize;
+        let pt = |i: usize, j: usize| {
+            let x = 20. * i as f64 / n as f64 - 5.;
+            let y = 16. * j as f64 / n as f64 - 3.;
+            [x, y, 0.05 * x * x + 0.02 * y]
+        };
+        for j in 0..n {
+            for i in 0..n {
+                tris.push([pt(i, j), pt(i + 1, j), pt(i + 1, j + 1)]);
+                tris.push([pt(i, j), pt(i + 1, j + 1), pt(i, j + 1)]);
+            }
+        }
+        let mut drive_csr = Drive::build(&mesh(tris.clone()), &never).unwrap();
+        assert!(matches!(drive_csr.buckets, Buckets::Csr { .. }));
+        let mut drive_map = Drive::build(&mesh(tris), &never).unwrap();
+        let origin = drive_map.origin;
+        let cell = drive_map.cell;
+        let v = &drive_map.v;
+        let t = &drive_map.t;
+        drive_map.buckets = Buckets::build(
+            t.len(),
+            |i| {
+                let ps = t[i].map(|k| v[k as usize]);
+                let lo = [0, 1].map(|k| ps.iter().map(|p| p[k]).fold(f64::INFINITY, f64::min));
+                let hi = [0, 1].map(|k| ps.iter().map(|p| p[k]).fold(f64::NEG_INFINITY, f64::max));
+                let key = |x: f64, y: f64| {
+                    (
+                        ((x - origin[0]) / cell).floor() as i64,
+                        ((y - origin[1]) / cell).floor() as i64,
+                    )
+                };
+                (key(lo[0], lo[1]), key(hi[0], hi[1]))
+            },
+            0,
+        )
+        .unwrap();
+        assert!(matches!(drive_map.buckets, Buckets::Map(_)));
+
+        // Every cell in and around the grid returns identical triangle slices in identical order.
+        for gx in -3..=16 {
+            for gy in -3..=16 {
+                assert_eq!(
+                    drive_csr.buckets.get((gx, gy)),
+                    drive_map.buckets.get((gx, gy)),
+                    "cell ({gx}, {gy})"
+                );
+            }
+        }
+        // Extreme out-of-range keys never overflow.
+        for extreme in [(i64::MIN, 0), (0, i64::MIN), (i64::MAX, i64::MAX)] {
+            assert!(drive_csr.buckets.get(extreme).is_empty());
+        }
+        // Spatial queries produce identical results.
+        for q in [
+            [-5.0, -3.0],
+            [0.3, 1.7],
+            [7.5, 5.2],
+            [15.0, 13.0],
+            [-10.0, 20.0],
+        ] {
+            assert_eq!(
+                drive_csr.candidates(q[0], q[1]),
+                drive_map.candidates(q[0], q[1])
+            );
+            assert_eq!(drive_csr.top_at(q), drive_map.top_at(q));
+            let p3 = [q[0], q[1], 0.05 * q[0] * q[0] + 0.02 * q[1]];
+            assert_eq!(drive_csr.locate(p3, 1e-4), drive_map.locate(p3, 1e-4));
+            assert_eq!(drive_csr.within(p3, 3.0), drive_map.within(p3, 3.0));
+            assert_eq!(
+                drive_csr.touching([p3[0], p3[1], p3[2] + 3.0], 3.0, TOUCH),
+                drive_map.touching([p3[0], p3[1], p3[2] + 3.0], 3.0, TOUCH)
+            );
+        }
+
+        // Memory-budget enforcement on CSR grid construction.
+        let refused = crate::resources::with_memory_budget(1, || drive_csr.index().err());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|e| e.contains("geodesic spatial bucket")),
+            "{refused:?}"
+        );
     }
 }

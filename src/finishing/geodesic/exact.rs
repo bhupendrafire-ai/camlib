@@ -58,28 +58,56 @@ fn axpy(a: Vec3, k: f64, b: Vec3) -> Vec3 {
     [a[0] + k * b[0], a[1] + k * b[1], a[2] + k * b[2]]
 }
 
+/// Up to two real roots of a quadratic (or linear) equation, stack-allocated.
+#[derive(Clone, Copy, Default)]
+struct Roots {
+    values: [f64; 2],
+    len: usize,
+}
+
+impl Roots {
+    #[inline]
+    fn push(&mut self, value: f64) {
+        self.values[self.len] = value;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[f64] {
+        &self.values[..self.len]
+    }
+}
+
 /// Real roots of a x^2 + b x + c = 0 (linear when a vanishes against the
-/// other coefficients), appended to `out`.
-fn roots(a: f64, b: f64, c: f64, out: &mut Vec<f64>) {
+/// other coefficients), stack-allocated.
+fn roots_fixed(a: f64, b: f64, c: f64) -> Roots {
+    let mut out = Roots::default();
     let s = a.abs().max(b.abs()).max(c.abs());
     if s == 0. || !s.is_finite() {
-        return;
+        return out;
     }
     if a.abs() <= 1e-13 * s {
         if b != 0. {
             out.push(-c / b);
         }
-        return;
+        return out;
     }
     let disc = b * b - 4. * a * c;
     if disc < 0. {
-        return;
+        return out;
     }
     let q = -0.5 * (b + b.signum() * disc.sqrt());
     out.push(q / a);
     if q != 0. {
         out.push(c / q);
     }
+    out
+}
+
+/// Real roots of a x^2 + b x + c = 0 (linear when a vanishes against the
+/// other coefficients), appended to `out`.
+fn roots(a: f64, b: f64, c: f64, out: &mut Vec<f64>) {
+    out.extend_from_slice(roots_fixed(a, b, c).as_slice());
 }
 
 /// Mesh connectivity for propagation: edges (a < b) with their faces, each
@@ -254,7 +282,8 @@ impl Src {
 
 /// Where two windows' distances along an edge are equal: the roots of a
 /// quadratic (2005 section 3.3, 2007 section 4.2.2), unfiltered.
-fn ties(p: &Src, q: &Src, out: &mut Vec<f64>) {
+fn ties(p: &Src, q: &Src) -> Roots {
+    let mut out = Roots::default();
     match (*p, *q) {
         (
             Src::Point {
@@ -280,30 +309,25 @@ fn ties(p: &Src, q: &Src, out: &mut Vec<f64>) {
                 if k1 != 0. {
                     out.push(-k0 / k1);
                 }
-                return;
+                return out;
             }
-            roots(
+            roots_fixed(
                 k1 * k1 - 4. * b * b,
                 2. * k1 * k0 + 8. * b * b * a1,
                 k0 * k0 - 4. * b * b * (a1 * a1 + h1 * h1),
-                out,
-            );
+            )
         }
         (Src::Point { x: a, y: h, s }, Src::Line { ux, c, .. })
         | (Src::Line { ux, c, .. }, Src::Point { x: a, y: h, s }) => {
             // r = (c - s) + ux x, squared.
             let n = c - s;
-            roots(
-                1. - ux * ux,
-                -2. * a - 2. * ux * n,
-                a * a + h * h - n * n,
-                out,
-            );
+            roots_fixed(1. - ux * ux, -2. * a - 2. * ux * n, a * a + h * h - n * n)
         }
         (Src::Line { ux: u0, c: c0, .. }, Src::Line { ux: u1, c: c1, .. }) => {
             if u0 != u1 {
                 out.push((c1 - c0) / (u0 - u1));
             }
+            out
         }
     }
 }
@@ -353,6 +377,32 @@ impl Ord for Event {
     }
 }
 
+/// Reusable scratch buffers for `Field::add` (avoiding per-window heap
+/// allocations during source insertion and propagation; released when
+/// `Field::compute` finishes).
+#[derive(Default)]
+struct AddScratch {
+    run: Vec<u32>,
+    survivors: Vec<u32>,
+    keep: Vec<(f64, f64)>,
+    next: Vec<(f64, f64)>,
+    pieces: Vec<(f64, f64)>,
+    pts: Vec<f64>,
+    better: Vec<(f64, f64)>,
+}
+
+impl AddScratch {
+    fn bytes(&self) -> u128 {
+        (self.run.capacity() + self.survivors.capacity()) as u128 * 4
+            + (self.keep.capacity()
+                + self.next.capacity()
+                + self.pieces.capacity()
+                + self.better.capacity()) as u128
+                * 16
+            + self.pts.capacity() as u128 * 8
+    }
+}
+
 /// The exact distance field: windows on every edge reached within `limit`.
 pub(super) struct Field<'a> {
     v: &'a [Vec3],
@@ -369,6 +419,7 @@ pub(super) struct Field<'a> {
     /// it is behind every one of them).
     behind: HashMap<(u32, [u64; 3]), Vec<Vec3>>,
     queue: BinaryHeap<Event>,
+    scratch: AddScratch,
     limit: f64,
 }
 
@@ -417,6 +468,7 @@ impl<'a> Field<'a> {
             in_face: HashMap::new(),
             behind: HashMap::new(),
             queue: BinaryHeap::new(),
+            scratch: AddScratch::default(),
             limit,
         };
         for &piece in sources {
@@ -450,7 +502,8 @@ impl<'a> Field<'a> {
                     return Err("geodesic planning cancelled".into());
                 }
                 crate::resources::check_growing(
-                    field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
+                    field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2
+                        + field.scratch.bytes(),
                     "geodesic distance windows",
                     || format!("after {n} of {} source pieces", sources.len()),
                 )?;
@@ -530,7 +583,8 @@ impl<'a> Field<'a> {
                     return Err("geodesic planning cancelled".into());
                 }
                 crate::resources::check_growing(
-                    field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2,
+                    field.wins.len() as u128 * std::mem::size_of::<Win>() as u128 * 2
+                        + field.scratch.bytes(),
                     "geodesic distance windows",
                     || {
                         let to = if field.limit.is_finite() {
@@ -598,6 +652,7 @@ impl<'a> Field<'a> {
             list.sort_by(|&i, &j| wins[i as usize].b0.total_cmp(&wins[j as usize].b0));
         }
         field.queue = BinaryHeap::new();
+        field.scratch = AddScratch::default();
         Ok(field)
     }
 
@@ -1146,8 +1201,16 @@ impl<'a> Field<'a> {
         }
     }
 
-    /// The sub-intervals of [lo, hi] where `p` is strictly shorter than `q`.
-    fn better(p: &Src, q: &Src, lo: f64, hi: f64) -> Vec<(f64, f64)> {
+    /// The sub-intervals of [lo, hi] where `p` is strictly shorter than `q`,
+    /// written into `out` reusing `pts`.
+    fn better_into(
+        p: &Src,
+        q: &Src,
+        lo: f64,
+        hi: f64,
+        pts: &mut Vec<f64>,
+        out: &mut Vec<(f64, f64)>,
+    ) {
         let g = |x: f64| {
             let (dp, dq) = (p.edge(x), q.edge(x));
             if dp < dq - 1e-10 * (1. + dq) {
@@ -1158,10 +1221,14 @@ impl<'a> Field<'a> {
                 0
             }
         };
-        let mut cuts = vec![];
-        ties(p, q, &mut cuts);
-        let mut pts = vec![lo];
-        pts.extend(cuts.into_iter().filter(|&x| x > lo && x < hi));
+        let cuts = ties(p, q);
+        pts.clear();
+        pts.push(lo);
+        for &x in cuts.as_slice() {
+            if x > lo && x < hi {
+                pts.push(x);
+            }
+        }
         pts.push(hi);
         pts.sort_by(f64::total_cmp);
         // A strict sign change left without a root (rounding near a double
@@ -1191,7 +1258,7 @@ impl<'a> Field<'a> {
             }
             k += 1;
         }
-        let mut out: Vec<(f64, f64)> = vec![];
+        out.clear();
         for k in 0..pts.len() - 1 {
             let (x0, x1) = (pts[k], pts[k + 1]);
             if x1 <= x0 {
@@ -1206,7 +1273,6 @@ impl<'a> Field<'a> {
                 }
             }
         }
-        out
     }
 
     fn touch(&mut self, vx: u32, d: f64) {
@@ -1240,61 +1306,71 @@ impl<'a> Field<'a> {
         while i1 < list.len() && self.wins[list[i1] as usize].b0 < w.b1 + tiny {
             i1 += 1;
         }
-        let run: Vec<u32> = list[i0..i1].to_vec();
-        let mut survivors: Vec<u32> = Vec::with_capacity(run.len() + 2);
-        let mut keep: Vec<(f64, f64)> = vec![(w.b0, w.b1)];
-        for id in run {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.run.clear();
+        scratch.run.extend_from_slice(&list[i0..i1]);
+        scratch.survivors.clear();
+        scratch.keep.clear();
+        scratch.keep.push((w.b0, w.b1));
+        for &id in &scratch.run {
             let u = self.wins[id as usize];
             let (lo, hi) = (u.b0.max(w.b0), u.b1.min(w.b1));
             if hi - lo <= tiny {
-                survivors.push(id);
+                scratch.survivors.push(id);
                 continue;
             }
-            let better = Self::better(&w.src, &u.src, lo, hi);
+            Self::better_into(
+                &w.src,
+                &u.src,
+                lo,
+                hi,
+                &mut scratch.pts,
+                &mut scratch.better,
+            );
             // The new window keeps only `better` within [lo, hi].
-            let mut next = vec![];
-            for &(k0, k1) in &keep {
+            scratch.next.clear();
+            for &(k0, k1) in &scratch.keep {
                 let (o0, o1) = (k0.max(lo), k1.min(hi));
                 if o1 <= o0 {
-                    next.push((k0, k1));
+                    scratch.next.push((k0, k1));
                     continue;
                 }
                 if k0 < o0 {
-                    next.push((k0, o0));
+                    scratch.next.push((k0, o0));
                 }
-                for &(g0, g1) in &better {
+                for &(g0, g1) in &scratch.better {
                     let (c0, c1) = (g0.max(o0), g1.min(o1));
                     if c1 > c0 {
-                        next.push((c0, c1));
+                        scratch.next.push((c0, c1));
                     }
                 }
                 if o1 < k1 {
-                    next.push((o1, k1));
+                    scratch.next.push((o1, k1));
                 }
             }
-            keep = next;
-            if better.is_empty() {
-                survivors.push(id);
+            std::mem::swap(&mut scratch.keep, &mut scratch.next);
+            if scratch.better.is_empty() {
+                scratch.survivors.push(id);
                 continue;
             }
             // The existing window loses `better`.
-            let mut pieces = vec![];
+            scratch.pieces.clear();
             let mut at = u.b0;
-            for &(g0, g1) in &better {
+            for &(g0, g1) in &scratch.better {
                 if g0 - at > tiny {
-                    pieces.push((at, g0));
+                    scratch.pieces.push((at, g0));
                 }
                 at = at.max(g1);
             }
             if u.b1 - at > tiny {
-                pieces.push((at, u.b1));
+                scratch.pieces.push((at, u.b1));
             }
-            match pieces.split_first() {
+            match scratch.pieces.split_first() {
                 None => self.wins[id as usize].alive = false,
                 Some((&(p0, p1), rest)) => {
                     self.wins[id as usize].b0 = p0;
                     self.wins[id as usize].b1 = p1;
-                    survivors.push(id);
+                    scratch.survivors.push(id);
                     for &(r0, r1) in rest {
                         let nid = self.wins.len() as u32;
                         self.wins.push(Win {
@@ -1302,7 +1378,7 @@ impl<'a> Field<'a> {
                             b1: r1,
                             ..u
                         });
-                        survivors.push(nid);
+                        scratch.survivors.push(nid);
                         if u.queued {
                             self.queue.push(Event(u.src.lowest(r0, r1), nid, false));
                         }
@@ -1311,7 +1387,7 @@ impl<'a> Field<'a> {
             }
         }
         let [a, b] = self.topo.edges[e];
-        for (k0, k1) in keep {
+        for &(k0, k1) in &scratch.keep {
             if k1 - k0 <= tiny {
                 continue;
             }
@@ -1322,7 +1398,7 @@ impl<'a> Field<'a> {
                 ..w
             };
             self.wins.push(nw);
-            survivors.push(id);
+            scratch.survivors.push(id);
             if nw.queued {
                 self.queue.push(Event(nw.src.lowest(k0, k1), id, false));
             }
@@ -1334,8 +1410,11 @@ impl<'a> Field<'a> {
             }
         }
         let wins = &self.wins;
-        survivors.sort_by(|&i, &j| wins[i as usize].b0.total_cmp(&wins[j as usize].b0));
-        self.on_edge[e].splice(i0..i1, survivors);
+        scratch
+            .survivors
+            .sort_by(|&i, &j| wins[i as usize].b0.total_cmp(&wins[j as usize].b0));
+        self.on_edge[e].splice(i0..i1, scratch.survivors.iter().copied());
+        self.scratch = scratch;
     }
 
     /// The distance at parameter x along edge `e`.
@@ -2078,11 +2157,11 @@ pub(super) trait Distance {
             if same(&pa, &pb) || depth >= 64 || b - a <= 1e-12 * l {
                 continue;
             }
-            let mut cuts = vec![];
-            ties(&pa, &pb, &mut cuts);
-            for x in cuts
-                .into_iter()
-                .filter(|x| x.is_finite() && *x > a && *x < b)
+            let cuts = ties(&pa, &pb);
+            for &x in cuts
+                .as_slice()
+                .iter()
+                .filter(|x| x.is_finite() && **x > a && **x < b)
             {
                 take(self.edge_at(e, x), x, &mut m);
                 stack.push((a, x, depth + 1));
@@ -2110,13 +2189,27 @@ pub(super) trait Distance {
 
     /// `face_peaks`, only those above `above` (the search is skipped where
     /// the Lipschitz bound shows none can be).
+    #[cfg(test)]
     fn face_peaks_above(&self, f: u32, above: f64) -> Vec<(Vec3, f64)> {
-        let (v, t, topo) = self.mesh();
+        let (_, _, topo) = self.mesh();
+        let edge_max = topo.tri_edges[f as usize].map(|e| self.edge_max(e));
+        self.face_peaks_above_with_edges(f, above, edge_max)
+    }
+
+    /// `face_peaks_above` reusing the already-computed `edge_max` of face `f`'s
+    /// three edges (in `topo.tri_edges[f]` order).
+    fn face_peaks_above_with_edges(
+        &self,
+        f: u32,
+        above: f64,
+        edge_max: [f64; 3],
+    ) -> Vec<(Vec3, f64)> {
+        let (v, t, _) = self.mesh();
         let tri = t[f as usize].map(|k| v[k as usize]);
         let vals = t[f as usize].map(|k| self.vertex_at(k));
         let mut lb = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        for &e in &topo.tri_edges[f as usize] {
-            lb = lb.max(self.edge_max(e));
+        for m in edge_max {
+            lb = lb.max(m);
         }
         let r = |i: usize| (0..3).map(|j| norm(sub(tri[i], tri[j]))).fold(0., f64::max);
         let ub = (0..3).map(|i| vals[i] + r(i)).fold(f64::INFINITY, f64::min);
@@ -2335,7 +2428,21 @@ pub(super) trait Distance {
 
     /// The exact maximum over face `f` and where: its vertices, its edges'
     /// maxima, its interior peaks.
+    #[cfg(test)]
     fn face_max(&self, f: u32, peaks: &[(Vec3, f64)]) -> (f64, Vec3) {
+        let (_, _, topo) = self.mesh();
+        let edge_argmax = topo.tri_edges[f as usize].map(|e| self.edge_argmax(e));
+        self.face_max_with_edges(f, edge_argmax, peaks)
+    }
+
+    /// `face_max` reusing the already-computed `edge_argmax` of face `f`'s
+    /// three edges (in `topo.tri_edges[f]` order).
+    fn face_max_with_edges(
+        &self,
+        f: u32,
+        edge_argmax: [(f64, f64); 3],
+        peaks: &[(Vec3, f64)],
+    ) -> (f64, Vec3) {
         let (v, t, topo) = self.mesh();
         let mut best = (f64::NEG_INFINITY, [0.; 3]);
         for &k in &t[f as usize] {
@@ -2343,8 +2450,7 @@ pub(super) trait Distance {
                 best = (self.vertex_at(k), v[k as usize]);
             }
         }
-        for &e in &topo.tri_edges[f as usize] {
-            let (m, x) = self.edge_argmax(e);
+        for (&e, (m, x)) in topo.tri_edges[f as usize].iter().zip(edge_argmax) {
             if m > best.0 {
                 let o = v[topo.edges[e as usize][0] as usize];
                 best = (m, axpy(o, x, topo.xhat[e as usize]));
@@ -2583,14 +2689,12 @@ fn triple(a: &F2, b: &F2, c: &F2) -> Vec<([f64; 2], f64)> {
     let (c1, s1) = circles[0];
     let w = [p[0] - c1[0], p[1] - c1[1]];
     // |P + Q v - c1|^2 = (v - s1)^2
-    let mut vs = vec![];
-    roots(
+    let vs = roots_fixed(
         q[0] * q[0] + q[1] * q[1] - 1.,
         2. * (q[0] * w[0] + q[1] * w[1] + s1),
         w[0] * w[0] + w[1] * w[1] - s1 * s1,
-        &mut vs,
     );
-    for v in vs {
+    for &v in vs.as_slice() {
         if circles.iter().all(|&(_, s)| v >= s) {
             out.push(([p[0] + q[0] * v, p[1] + q[1] * v], v));
         }
@@ -3224,6 +3328,109 @@ mod tests {
             for s in FaceQuery::new(&field, g).crossings_on(a, m, level, sa, sm) {
                 let q = axpy(a, s, sub(m, a));
                 assert!((field.at(g, q) - level).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_reuse_releases_memory_and_precomputed_edge_maxima_match_exactly() {
+        let never = AtomicBool::new(false);
+        let (v, t) = grid(6, 12., |x, y| {
+            let dx = x - 6.;
+            let dy = y - 6.;
+            (36. - 0.25 * (dx * dx + dy * dy)).max(0.).sqrt()
+        });
+        let (v, t, topo) = build(v, t);
+        let (f0, p0) = locate(&v, &t, [2.2, 3.4]);
+        let (f1, p1) = locate(&v, &t, [9.7, 8.1]);
+        let field = Field::compute(
+            &v,
+            &t,
+            &topo,
+            &[Piece::Point(f0, p0), Piece::Point(f1, p1)],
+            f64::INFINITY,
+            &never,
+        )
+        .unwrap();
+        assert_eq!(
+            field.scratch.bytes(),
+            0,
+            "completed field must release temporary add scratch buffers"
+        );
+        let edge_argmax: Vec<(f64, f64)> = (0..topo.edges.len() as u32)
+            .map(|e| field.edge_argmax(e))
+            .collect();
+        for f in 0..t.len() as u32 {
+            let edges = topo.tri_edges[f as usize];
+            let argmax = edges.map(|e| edge_argmax[e as usize]);
+            let peaks_direct = field.face_peaks_above(f, 0.5);
+            let peaks_cached = field.face_peaks_above_with_edges(f, 0.5, argmax.map(|x| x.0));
+            assert_eq!(peaks_direct.len(), peaks_cached.len(), "face {f}");
+            for (a, b) in peaks_direct.iter().zip(&peaks_cached) {
+                assert_eq!(a.0.map(f64::to_bits), b.0.map(f64::to_bits), "face {f}");
+                assert_eq!(a.1.to_bits(), b.1.to_bits(), "face {f}");
+            }
+            let max_direct = field.face_max(f, &peaks_direct);
+            let max_cached = field.face_max_with_edges(f, argmax, &peaks_cached);
+            assert_eq!(max_direct.0.to_bits(), max_cached.0.to_bits(), "face {f}");
+            assert_eq!(
+                max_direct.1.map(f64::to_bits),
+                max_cached.1.map(f64::to_bits),
+                "face {f}"
+            );
+        }
+        // Verify better_into matches independent sampling across circular/linear pairs.
+        let pairs = [
+            (
+                Src::Point {
+                    x: 1.5,
+                    y: -2.0,
+                    s: 0.4,
+                },
+                Src::Point {
+                    x: 4.0,
+                    y: -1.5,
+                    s: 0.2,
+                },
+            ),
+            (
+                Src::Point {
+                    x: 2.0,
+                    y: -1.0,
+                    s: 0.5,
+                },
+                Src::Line {
+                    ux: 0.6,
+                    uy: 0.8,
+                    c: 1.1,
+                },
+            ),
+            (
+                Src::Line {
+                    ux: 0.3,
+                    uy: 0.95,
+                    c: 0.8,
+                },
+                Src::Line {
+                    ux: -0.4,
+                    uy: 0.91,
+                    c: 2.9,
+                },
+            ),
+        ];
+        let mut pts = Vec::new();
+        let mut out = Vec::new();
+        for (p, q) in pairs {
+            Field::better_into(&p, &q, 0., 6., &mut pts, &mut out);
+            for k in 0..=120 {
+                let x = 6. * k as f64 / 120.;
+                let (dp, dq) = (p.edge(x), q.edge(x));
+                let in_out = out.iter().any(|&(a, b)| x > a + 1e-7 && x < b - 1e-7);
+                if dp < dq - 1e-6 {
+                    assert!(in_out || out.iter().any(|&(a, b)| x >= a - 1e-7 && x <= b + 1e-7));
+                } else if dp > dq + 1e-6 {
+                    assert!(!in_out);
+                }
             }
         }
     }
