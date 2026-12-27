@@ -1229,10 +1229,7 @@ impl ObliqueSurface {
         let (_, around) = tool.noncutting_solids();
         let middle = (bottom + top) / 2.;
         let (crossings, first) = self.crossings(&start, middle);
-        if crossings % 2 == 1 || first < around.heights()[1] {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(crossings % 2 == 0 && first >= around.heights()[1])
     }
 
     /// The other half of `check_move`: a tool whose every sweep is clear of
