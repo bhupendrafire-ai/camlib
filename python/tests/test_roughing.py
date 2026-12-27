@@ -465,17 +465,21 @@ class RoughingTest(unittest.TestCase):
         spline = Roughing.from_solid('ellipsoid', c['tools'][0], ellipsoid, **cut)
         self.assertLessEqual(spline.target.surface_error_mm, 0.005)
         self.assertTrue(any(f['kind'] == 'BSPLINE' for f in spline.target.source['face_bounds']))
-        # A surface of revolution of a spline is bounded and meshes watertight.
-        from support.spline_solids import offset_surface_solid, revolved_spline
+        # Surfaces of revolution and regular offset surfaces are bounded and mesh watertight.
+        from support.spline_solids import offset_surface_solid, revolved_spline, singular_offset_surface_solid
 
         revolved = Roughing.from_solid('revolved', c['tools'][0], revolved_spline(), **cut)
         self.assertLessEqual(revolved.target.surface_error_mm, 0.005)
         self.assertTrue(any(f['kind'] == 'REVOLUTION' for f in revolved.target.source['face_bounds']))
-        # An offset surface still has no interpolation bound and exercises the
-        # unsupported-surface preflight, which names the face.
-        unsupported = offset_surface_solid()
+        offset = Roughing.from_solid('offset', c['tools'][0], offset_surface_solid(), **cut)
+        self.assertLessEqual(offset.target.surface_error_mm, 0.005)
+        self.assertTrue(any(f['kind'] == 'OFFSET' for f in offset.target.source['face_bounds']))
+        # An offset surface whose basis normal vanishes exercises the refusal preflight, naming the face.
+        unsupported = singular_offset_surface_solid()
         self.assertTrue(unsupported.isValid())
-        with self.assertRaisesRegex(ValueError, r'face \d+ \(OFFSET, .*\): no parametric interpolation bound'):
+        with self.assertRaisesRegex(
+            ValueError, r'face \d+ \(OFFSET, .*\): GeomAbs_OffsetSurface: cannot certify positive basis normal norm'
+        ):
             Roughing.from_solid('unsupported', c['tools'][0], unsupported, **cut)
 
     def test_generic_python_checked_post_and_independent_setup_reuse(self):

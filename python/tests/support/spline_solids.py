@@ -126,7 +126,7 @@ def revolved_spline():
 
 def offset_surface_solid(offset=0.5, depth=5.0):
     """An offset of the saddle B-spline surface extruded down: a valid solid
-    carrying an OFFSET face, for which the adapter has no bound."""
+    carrying two smooth OFFSET faces."""
     from OCP.BRepAdaptor import BRepAdaptor_Surface
     from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
     from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
@@ -135,4 +135,26 @@ def offset_surface_solid(offset=0.5, depth=5.0):
 
     base = BRepAdaptor_Surface(saddle_face().wrapped).Surface().Surface()
     face = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, offset), 1e-7).Face()
+    return cq.Shape.cast(BRepPrimAPI_MakePrism(face, gp_Vec(0, 0, -depth)).Shape())
+
+
+def singular_offset_surface_solid(offset=0.5, depth=5.0):
+    """An offset of a pinched Bezier surface (collapsed v=0 edge where F_u x F_v = 0),
+    extruded down: a valid solid carrying an OFFSET face with a singular basis normal."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+    from OCP.Geom import Geom_BezierSurface, Geom_OffsetSurface
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    try:
+        from OCP.TColgp import TColgp_Array2OfPnt as Points
+    except ImportError:  # OCP 8 moved collection aliases.
+        from OCP.collections import Array2_gp_Pnt as Points
+
+    poles = Points(1, 2, 1, 2)
+    poles.SetValue(1, 1, gp_Pnt(0.0, 0.0, 0.0))
+    poles.SetValue(2, 1, gp_Pnt(0.0, 0.0, 0.0))
+    poles.SetValue(1, 2, gp_Pnt(0.0, 5.0, 0.0))
+    poles.SetValue(2, 2, gp_Pnt(5.0, 5.0, 0.0))
+    face = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(Geom_BezierSurface(poles), offset), 1e-6).Face()
     return cq.Shape.cast(BRepPrimAPI_MakePrism(face, gp_Vec(0, 0, -depth)).Shape())

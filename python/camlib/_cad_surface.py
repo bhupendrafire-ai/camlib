@@ -170,13 +170,14 @@ def _patch_row(patch):
     )
 
 
-def _spline_bounds(adaptor):
+def _spline_bounds(adaptor, cancel=None):
     """`_SplineBounds` of a face on a B-spline or Bezier surface, on the
-    extrusion or revolution of a B-spline, Bezier or offset curve; None for
-    any other surface."""
+    extrusion or revolution of a B-spline, Bezier or offset curve, or on a
+    regular offset surface; None for analytic surfaces."""
     from OCP.GeomAbs import (
         GeomAbs_BezierSurface,
         GeomAbs_BSplineSurface,
+        GeomAbs_OffsetSurface,
         GeomAbs_SurfaceOfExtrusion,
         GeomAbs_SurfaceOfRevolution,
     )
@@ -187,6 +188,8 @@ def _spline_bounds(adaptor):
         return _extrusion_bounds(adaptor)
     if kind == GeomAbs_SurfaceOfRevolution:
         return _revolution_bounds(adaptor)
+    if kind == GeomAbs_OffsetSurface:
+        return _offset_surface_bounds(adaptor, cancel=cancel)
     if kind == GeomAbs_BezierSurface:
         patch = adaptor.Bezier()
         u0, u1, v0, v1 = patch.Bounds()
@@ -707,6 +710,1256 @@ def _analytic_revolution_local(adaptor, *, allow_none=False):
     raise ValueError(f'no derivative bound for CAD surface of revolution meridian {bkind}')
 
 
+_OFFSET_SURF_MAX_DEPTH = 16
+_OFFSET_SURF_TIGHTEN_DEPTH = 2
+_OFFSET_SURF_LOCAL_DEPTH = 4
+_OFFSET_SURF_SPLIT_BUDGET = 4096
+_OFFSET_REV_MAX_DEPTH = 20
+_OFFSET_REV_TIGHTEN_DEPTH = 3
+_OFFSET_REV_LOCAL_DEPTH = 6
+
+
+def _cross3(a, b):
+    return (
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    )
+
+
+def _unit_normal_bounds(n_u, n_v, n_uu, n_uv, n_vv, s_min):
+    """Certified upper bounds `(|n_u|, |n_v|, |n_uu|, |n_uv|, |n_vv|)` for unit
+    normal `n = N / |N|` when `|N| >= s_min > 0` and `|N_*| <= n_*`.
+
+    Differentiating `N = s n` (`s = |N|`, `n . n_a = 0`) gives:
+    - `|n_a| = |P_{n^perp}(N_a)| / s <= n_a / s_min`.
+    - `|(n_ab)_parallel| = |n_a . n_b| <= a * b` where `a = n_a / s_min`,
+      `b = n_b / s_min`.
+    - `|(n_ab)_perp| <= |N_ab| / s + (|s_a|/s)|n_b| + (|s_b|/s)|n_a|`.
+      By Cauchy-Schwarz on `(|s_a|/s, |n_a|)` and `(|n_b|, |s_b|/s)`, whose
+      norms are `|N_a|/s` and `|N_b|/s`, the cross term is at most `a * b`.
+    Orthogonality of parallel and perpendicular parts gives
+    `|n_ab| <= hypot(n_ab / s_min + a * b, a * b)`.
+    """
+    a_u = n_u / s_min
+    a_v = n_v / s_min
+    nuu = math.hypot(n_uu / s_min + a_u * a_u, a_u * a_u)
+    nuv = math.hypot(n_uv / s_min + a_u * a_v, a_u * a_v)
+    nvv = math.hypot(n_vv / s_min + a_v * a_v, a_v * a_v)
+    return a_u, a_v, nuu, nuv, nvv
+
+
+def _offset_params(adaptor):
+    """Return `(offset, trsf_is_negative)` for a `GeomAbs_OffsetSurface`,
+    refusing non-finite offsets or non-unit `TopLoc_Location` scale factors."""
+    offset = adaptor.OffsetValue()
+    if not math.isfinite(offset):
+        raise ValueError('GeomAbs_OffsetSurface: offset value must be finite')
+    trsf_neg = False
+    if hasattr(adaptor, 'Trsf'):
+        trsf = adaptor.Trsf()
+        scale = abs(trsf.ScaleFactor())
+        if not math.isfinite(scale) or abs(scale - 1.0) > 1e-12:
+            raise ValueError('GeomAbs_OffsetSurface: non-unit TopLoc_Location scale factor is not supported')
+        trsf_neg = bool(trsf.IsNegative())
+    return offset, trsf_neg
+
+
+def _signed_analytic_offset(offset, position, trsf_neg):
+    """Effective outward offset for an analytic basis whose underlying `gp_Ax3`
+    may be left-handed (e.g. mirrored via `BRepBuilderAPI_Transform` or `Moved`)."""
+    underlying_direct = bool(position.Direct()) != trsf_neg
+    return offset if underlying_direct else -offset
+
+
+def _finite_uv_box(adaptor, label):
+    u0, u1 = adaptor.FirstUParameter(), adaptor.LastUParameter()
+    v0, v1 = adaptor.FirstVParameter(), adaptor.LastVParameter()
+    if not (
+        math.isfinite(u0)
+        and math.isfinite(u1)
+        and math.isfinite(v0)
+        and math.isfinite(v1)
+        and abs(u0) < 1e90
+        and abs(u1) < 1e90
+        and abs(v0) < 1e90
+        and abs(v1) < 1e90
+        and u1 >= u0
+        and v1 >= v0
+    ):
+        raise ValueError(f'no derivative bound for an endless CAD {label}')
+    return u0, u1, v0, v1
+
+
+def _analytic_offset_local(adaptor, *, allow_none=False):
+    """Per-v-band derivative bounds callable for analytic basis surfaces of
+    `GeomAbs_OffsetSurface` whose bounds vary with `v` (Sphere, Cone)."""
+    from OCP.GeomAbs import (
+        GeomAbs_BezierSurface,
+        GeomAbs_BSplineSurface,
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+        GeomAbs_Torus,
+    )
+
+    offset, trsf_neg = _offset_params(adaptor)
+    basis = adaptor.BasisSurface()
+    bkind = basis.GetType()
+    if offset == 0.0:
+        return _local_bounds(basis)
+    if allow_none and bkind in (
+        GeomAbs_Plane,
+        GeomAbs_Cylinder,
+        GeomAbs_Torus,
+        GeomAbs_BSplineSurface,
+        GeomAbs_BezierSurface,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+    ):
+        return None
+    if bkind == GeomAbs_Sphere:
+        sph = basis.Sphere()
+        base_r = sph.Radius()
+        signed_offset = _signed_analytic_offset(offset, sph.Position(), trsf_neg)
+        r_eff = base_r + signed_offset
+        if not (math.isfinite(base_r) and base_r > 0.0 and math.isfinite(r_eff) and r_eff > 0.0):
+            raise ValueError('GeomAbs_OffsetSurface: offset sphere radius must stay positive')
+        r = r_eff * (1.0 + 1e-12)
+
+        def sphere_offset(v0, v1):
+            nearest = 0.0 if v0 <= 0 <= v1 else min(abs(v0), abs(v1))
+            farthest = max(abs(v0), abs(v1))
+            cosine = math.cos(nearest) if nearest < math.pi / 2 else 0.0
+            sine = math.sin(farthest) if farthest < math.pi / 2 else 1.0
+            return r * cosine, r, r * cosine, r * sine, r
+
+        return sphere_offset
+    if bkind == GeomAbs_Cone:
+        cone = basis.Cone()
+        ref = cone.RefRadius()
+        semi = cone.SemiAngle()
+        if not (math.isfinite(ref) and math.isfinite(semi)):
+            raise ValueError('GeomAbs_OffsetSurface: invalid cone basis')
+        signed_offset = _signed_analytic_offset(offset, cone.Position(), trsf_neg)
+        sin_a, cos_a = math.sin(semi), math.cos(semi)
+        v_lo, v_hi = adaptor.FirstVParameter(), adaptor.LastVParameter()
+        if not (math.isfinite(v_lo) and math.isfinite(v_hi) and abs(v_lo) < 1e90 and abs(v_hi) < 1e90 and v_hi >= v_lo):
+            raise ValueError('no derivative bound for an endless CAD offset cone')
+        rb0, rb1 = ref + v_lo * sin_a, ref + v_hi * sin_a
+        sign = 1.0 if (rb0 + rb1) >= 0.0 else -1.0
+        shift = sign * signed_offset * cos_a
+        ro0, ro1 = rb0 + shift, rb1 + shift
+        if (
+            (rb0 == 0.0 and rb1 == 0.0)
+            or sign * rb0 < -1e-12
+            or sign * rb1 < -1e-12
+            or sign * ro0 <= 0.0
+            or sign * ro1 <= 0.0
+        ):
+            raise ValueError('GeomAbs_OffsetSurface: offset cone crosses or collapses at apex')
+        off_ref = ref + shift
+        abs_sin = abs(sin_a) * (1.0 + 1e-12)
+
+        def conical_offset(v0, v1):
+            r = max(abs(off_ref + v0 * sin_a), abs(off_ref + v1 * sin_a)) * (1.0 + 1e-12)
+            return r, 1.0, r, abs_sin, 0.0
+
+        return conical_offset
+    return None
+
+
+def _patch_to_exact_hp(patch):
+    """Extract exact rational homogeneous poles `(( (wx, wy, wz), w ), ...)` from a Bezier patch."""
+    nu, nv = patch.NbUPoles(), patch.NbVPoles()
+    if nu < 2 or nv < 2:
+        raise ValueError('GeomAbs_OffsetSurface: basis Bezier patch is degenerate (degree < 1)')
+    is_rational = bool(patch.IsURational() or patch.IsVRational())
+    grid = []
+    for i in range(1, nu + 1):
+        row = []
+        for j in range(1, nv + 1):
+            coord = patch.Pole(i, j).Coord()
+            weight = patch.Weight(i, j)
+            if not (all(math.isfinite(c) for c in coord) and math.isfinite(weight) and weight > 0.0):
+                raise ValueError('GeomAbs_OffsetSurface: invalid basis patch poles or weights')
+            fw = Fraction(weight)
+            row.append((tuple(fw * Fraction(c) for c in coord), fw))
+        grid.append(tuple(row))
+    return tuple(grid), is_rational
+
+
+def _split_half_hp(hp):
+    """Exact rational de Casteljau midpoint split at 1/2 (avoids two multiplies per step)."""
+    left = [hp[0]]
+    right = [hp[-1]]
+    cur = list(hp)
+    for _ in range(len(hp) - 1):
+        nxt = [
+            (((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2), (w0 + w1) / 2)
+            for (p0, w0), (p1, w1) in zip(cur, cur[1:])
+        ]
+        left.append(nxt[0])
+        right.append(nxt[-1])
+        cur = nxt
+    right.reverse()
+    return left, right
+
+
+def _split_patch_u_half(hp):
+    nv = len(hp[0])
+    left_cols = []
+    right_cols = []
+    for j in range(nv):
+        lc, rc = _split_half_hp([hp[i][j] for i in range(len(hp))])
+        left_cols.append(lc)
+        right_cols.append(rc)
+    nu = len(hp)
+    left = tuple(tuple(left_cols[j][i] for j in range(nv)) for i in range(nu))
+    right = tuple(tuple(right_cols[j][i] for j in range(nv)) for i in range(nu))
+    return left, right
+
+
+def _split_patch_v_half(hp):
+    left_rows = []
+    right_rows = []
+    for row in hp:
+        lr, rr = _split_half_hp(row)
+        left_rows.append(tuple(lr))
+        right_rows.append(tuple(rr))
+    return tuple(left_rows), tuple(right_rows)
+
+
+def _segment_patch_exact(hp, u0, u1, v0, v1, ua, ub, va, vb):
+    from ._offset_curve import _segment_exact_hp
+
+    cur = hp
+    fu0, fu1, fua, fub = Fraction(u0), Fraction(u1), Fraction(ua), Fraction(ub)
+    if fua > fu0 or fub < fu1:
+        nv = len(cur[0])
+        cols = [_segment_exact_hp([cur[i][j] for i in range(len(cur))], u0, u1, ua, ub) for j in range(nv)]
+        nu = len(cur)
+        cur = tuple(tuple(cols[j][i] for j in range(nv)) for i in range(nu))
+    fv0, fv1, fva, fvb = Fraction(v0), Fraction(v1), Fraction(va), Fraction(vb)
+    if fva > fv0 or fvb < fv1:
+        cur = tuple(tuple(_segment_exact_hp(list(row), v0, v1, va, vb)) for row in cur)
+    return cur
+
+
+def _patch_corner_normal_degenerate(hp, du, dv):
+    """Fast exact check whether any of the 4 corners of a rational Bezier patch has a vanishing normal."""
+    nu, nv = len(hp), len(hp[0])
+    deg_u = nu - 1
+    deg_v = nv - 1
+    for i, i_n, su in ((0, 1, 1), (nu - 1, nu - 2, -1)):
+        for j, j_n, sv in ((0, 1, 1), (nv - 1, nv - 2, -1)):
+            p0, w0 = hp[i][j]
+            pu, wu = hp[i_n][j]
+            pv, wv = hp[i][j_n]
+            f0 = tuple(p0[k] / w0 for k in range(3))
+            scale_u = su * deg_u * (wu / w0) / du
+            scale_v = sv * deg_v * (wv / w0) / dv
+            fu = tuple(float(scale_u * (pu[k] / wu - f0[k])) for k in range(3))
+            fv = tuple(float(scale_v * (pv[k] / wv - f0[k])) for k in range(3))
+            n_mag = _norm(_cross3(fu, fv))
+            ref = max(1.0, _norm(fu) * _norm(fv))
+            if n_mag <= 1e-14 * ref:
+                return True
+    return False
+
+
+def _bernstein_mid_weights(n):
+    """Bernstein basis weights `B_i^{n-1}(1/2)` as floats for `i = 0..n-1`."""
+    deg = n - 1
+    inv = 2.0**-deg
+    return tuple(math.comb(deg, i) * inv for i in range(n))
+
+
+def _eval_grid_mid_vec(grid):
+    if not grid or not grid[0]:
+        return (0.0, 0.0, 0.0)
+    bu = _bernstein_mid_weights(len(grid))
+    bv = _bernstein_mid_weights(len(grid[0]))
+    sx = sy = sz = 0.0
+    for i, row in enumerate(grid):
+        ui = bu[i]
+        rx = ry = rz = 0.0
+        for j, item in enumerate(row):
+            vj = bv[j]
+            rx += vj * float(item[0])
+            ry += vj * float(item[1])
+            rz += vj * float(item[2])
+        sx += ui * rx
+        sy += ui * ry
+        sz += ui * rz
+    return (sx, sy, sz)
+
+
+def _eval_grid_mid_scalar(grid):
+    if not grid or not grid[0]:
+        return 0.0
+    bu = _bernstein_mid_weights(len(grid))
+    bv = _bernstein_mid_weights(len(grid[0]))
+    total = 0.0
+    for i, row in enumerate(grid):
+        rs = 0.0
+        for j, item in enumerate(row):
+            rs += bv[j] * float(item)
+        total += bu[i] * rs
+    return total
+
+
+def _patch_offset_eval(hp, du, dv, is_rational, abs_offset, min_s=None):
+    """Certified derivative bounds on one rational Bezier patch for `G = F + d n`.
+
+    Returns `(s_min, n_mid, n_u, n_v, m_u * m_v, bounds5_or_None)`.
+    """
+    nu, nv = len(hp), len(hp[0])
+    corners = (hp[0][0], hp[0][-1], hp[-1][0], hp[-1][-1])
+    origin = tuple(sum(p[k] / w for p, w in corners) / 4 for k in range(3))
+    p_grid = [[tuple(wp[k] - w * origin[k] for k in range(3)) for wp, w in row] for row in hp]
+    w_grid = [[w for _, w in row] for row in hp]
+    w_min = float(min(w for row in w_grid for w in row))
+    if w_min <= 0.0:
+        raise ValueError('GeomAbs_OffsetSurface: basis weights must be positive')
+    radius = max(
+        _norm(tuple(float(p_grid[i][j][k] / w_grid[i][j]) for k in range(3))) for i in range(nu) for j in range(nv)
+    )
+
+    def diff_u(grid, span, vec):
+        if len(grid) < 2:
+            return []
+        scale = (len(grid) - 1) / span
+        cols = len(grid[0])
+        if vec:
+            return [
+                [tuple(scale * (grid[i + 1][j][k] - grid[i][j][k]) for k in range(3)) for j in range(cols)]
+                for i in range(len(grid) - 1)
+            ]
+        return [[scale * (grid[i + 1][j] - grid[i][j]) for j in range(cols)] for i in range(len(grid) - 1)]
+
+    def diff_v(grid, span, vec):
+        if not grid or len(grid[0]) < 2:
+            return []
+        scale = (len(grid[0]) - 1) / span
+        if vec:
+            return [
+                [tuple(scale * (row[j + 1][k] - row[j][k]) for k in range(3)) for j in range(len(row) - 1)]
+                for row in grid
+            ]
+        return [[scale * (row[j + 1] - row[j]) for j in range(len(row) - 1)] for row in grid]
+
+    def max_vec(grid):
+        best = 0.0
+        for row in grid:
+            for item in row:
+                val = _norm((float(item[0]), float(item[1]), float(item[2])))
+                if val > best:
+                    best = val
+        return best
+
+    def max_scalar(grid):
+        best = 0.0
+        for row in grid:
+            for item in row:
+                val = abs(float(item))
+                if val > best:
+                    best = val
+        return best
+
+    pu = diff_u(p_grid, du, True)
+    pv = diff_v(p_grid, dv, True)
+    puu = diff_u(pu, du, True)
+    puv = diff_v(pu, dv, True)
+    pvv = diff_v(pv, dv, True)
+    puuu = diff_u(puu, du, True)
+    puuv = diff_v(puu, dv, True)
+    puvv = diff_v(puv, dv, True)
+    pvvv = diff_v(pvv, dv, True)
+
+    npu, npv = max_vec(pu), max_vec(pv)
+    npuu, npuv, npvv = max_vec(puu), max_vec(puv), max_vec(pvv)
+    npuuu, npuuv, npuvv, npvvv = max_vec(puuu), max_vec(puuv), max_vec(puvv), max_vec(pvvv)
+
+    if is_rational:
+        wu = diff_u(w_grid, du, False)
+        wv = diff_v(w_grid, dv, False)
+        wuu = diff_u(wu, du, False)
+        wuv = diff_v(wu, dv, False)
+        wvv = diff_v(wv, dv, False)
+        wuuu = diff_u(wuu, du, False)
+        wuuv = diff_v(wuu, dv, False)
+        wuvv = diff_v(wuv, dv, False)
+        wvvv = diff_v(wvv, dv, False)
+        mw_u, mw_v = max_scalar(wu), max_scalar(wv)
+        mw_uu, mw_uv, mw_vv = max_scalar(wuu), max_scalar(wuv), max_scalar(wvv)
+        mw_uuu, mw_uuv, mw_uvv, mw_vvv = max_scalar(wuuu), max_scalar(wuuv), max_scalar(wuvv), max_scalar(wvvv)
+    else:
+        mw_u = mw_v = mw_uu = mw_uv = mw_vv = mw_uuu = mw_uuv = mw_uvv = mw_vvv = 0.0
+
+    # Multivariate Leibniz bounds on rational F = P / w, guarded for float rounding.
+    g = 1.0 + 1e-12
+    m_u = ((npu + mw_u * radius) / w_min) * g
+    m_v = ((npv + mw_v * radius) / w_min) * g
+    m_uu = ((npuu + 2.0 * mw_u * m_u + mw_uu * radius) / w_min) * g
+    m_uv = ((npuv + mw_u * m_v + mw_v * m_u + mw_uv * radius) / w_min) * g
+    m_vv = ((npvv + 2.0 * mw_v * m_v + mw_vv * radius) / w_min) * g
+    m_uuu = ((npuuu + 3.0 * mw_u * m_uu + 3.0 * mw_uu * m_u + mw_uuu * radius) / w_min) * g
+    m_uuv = ((npuuv + 2.0 * mw_u * m_uv + mw_v * m_uu + mw_uu * m_v + 2.0 * mw_uv * m_u + mw_uuv * radius) / w_min) * g
+    m_uvv = ((npuvv + 2.0 * mw_v * m_uv + mw_u * m_vv + mw_vv * m_u + 2.0 * mw_uv * m_v + mw_uvv * radius) / w_min) * g
+    m_vvv = ((npvvv + 3.0 * mw_v * m_vv + 3.0 * mw_vv * m_v + mw_vvv * radius) / w_min) * g
+
+    # Bounds on N = F_u x F_v and its first/second partials (noting F_uv x F_uv = 0).
+    n_u = (m_uu * m_v + m_u * m_uv) * g
+    n_v = (m_uv * m_v + m_u * m_vv) * g
+    n_uu = (m_uuu * m_v + 2.0 * m_uu * m_uv + m_u * m_uuv) * g
+    n_uv = (m_uuv * m_v + m_uu * m_vv + m_u * m_uvv) * g
+    n_vv = (m_uvv * m_v + 2.0 * m_uv * m_vv + m_u * m_vvv) * g
+
+    # Midpoint normal N(1/2, 1/2) = F_u(1/2, 1/2) x F_v(1/2, 1/2) directly from the shifted grids.
+    pu_mid = _eval_grid_mid_vec(pu)
+    pv_mid = _eval_grid_mid_vec(pv)
+    if is_rational:
+        p_mid = _eval_grid_mid_vec(p_grid)
+        w_mid = _eval_grid_mid_scalar(w_grid)
+        wu_mid = _eval_grid_mid_scalar(wu)
+        wv_mid = _eval_grid_mid_scalar(wv)
+        f_mid = (p_mid[0] / w_mid, p_mid[1] / w_mid, p_mid[2] / w_mid)
+        fu_mid = tuple((pu_mid[k] - wu_mid * f_mid[k]) / w_mid for k in range(3))
+        fv_mid = tuple((pv_mid[k] - wv_mid * f_mid[k]) / w_mid for k in range(3))
+    else:
+        fu_mid = tuple(pu_mid[k] / w_min for k in range(3))
+        fv_mid = tuple(pv_mid[k] / w_min for k in range(3))
+    n_mid = _norm(_cross3(fu_mid, fv_mid))
+    n_var = 0.5 * (n_u * float(du) + n_v * float(dv))
+    s_loc = n_mid - n_var - 64.0 * math.ulp(max(1.0, n_mid, n_var, m_u * m_v))
+    s_use = max(s_loc, min_s) if min_s is not None else s_loc
+    n_scale = max(n_mid, m_u * m_v)
+    if s_use <= 0.0 or (min_s is None and s_use <= 1e-12 * n_scale):
+        return s_use, n_mid, n_u, n_v, n_scale, None
+    s_safe = s_use * (1.0 - 1e-12)
+    nu_b, nv_b, nuu_b, nuv_b, nvv_b = _unit_normal_bounds(n_u, n_v, n_uu, n_uv, n_vv, s_safe)
+    bounds = (
+        (m_u + abs_offset * nu_b) * g,
+        (m_v + abs_offset * nv_b) * g,
+        (m_uu + abs_offset * nuu_b) * g,
+        (m_uv + abs_offset * nuv_b) * g,
+        (m_vv + abs_offset * nvv_b) * g,
+    )
+    if not all(math.isfinite(x) for x in bounds):
+        raise ValueError('GeomAbs_OffsetSurface: nonfinite derivative bound')
+    return s_safe, n_mid, n_u, n_v, n_scale, bounds
+
+
+class _OffsetPatchNode:
+    """Dyadic sub-patch node in `_OffsetSurfaceBounds`, split lazily at `1/2`."""
+
+    __slots__ = ('hp', 'fu0', 'fu1', 'fv0', 'fv1', 'u0', 'u1', 'v0', 'v1', 'bounds', 's_min', 'depth', 'children')
+
+    def __init__(self, hp, fu0, fu1, fv0, fv1, bounds, s_min, depth):
+        self.hp = hp
+        self.fu0 = fu0
+        self.fu1 = fu1
+        self.fv0 = fv0
+        self.fv1 = fv1
+        self.u0 = float(fu0)
+        self.u1 = float(fu1)
+        self.v0 = float(fv0)
+        self.v1 = float(fv1)
+        self.bounds = bounds
+        self.s_min = s_min
+        self.depth = depth
+        self.children = None
+
+
+def _subdivide_offset_patch(hp0, u0, u1, v0, v1, is_rational, abs_offset, cancel, budget):
+    half = Fraction(1, 2)
+    leaves = []
+
+    def walk(hp, ua, ub, va, vb, depth):
+        _check_cancel(cancel)
+        du = ub - ua
+        dv = vb - va
+        if _patch_corner_normal_degenerate(hp, du, dv):
+            raise ValueError('GeomAbs_OffsetSurface: cannot certify positive basis normal norm (singular normal)')
+        s_min, n_mid, n_u, n_v, n_scale, bounds = _patch_offset_eval(hp, du, dv, is_rational, abs_offset)
+        if n_mid <= 1e-14 * max(1.0, n_scale):
+            raise ValueError('GeomAbs_OffsetSurface: cannot certify positive basis normal norm (singular normal)')
+        need_cert = bounds is None
+        need_tight = (not need_cert) and depth < _OFFSET_SURF_TIGHTEN_DEPTH and s_min < 0.75 * n_mid
+        if need_cert or need_tight:
+            if depth >= _OFFSET_SURF_MAX_DEPTH or budget[0] <= 0:
+                if need_cert:
+                    raise ValueError(
+                        'GeomAbs_OffsetSurface: cannot certify positive basis normal norm '
+                        '(basis normal vanishes or becomes too small)'
+                    )
+            else:
+                budget[0] -= 1
+                if n_u * float(du) >= n_v * float(dv):
+                    left, right = _split_patch_u_half(hp)
+                    um = (ua + ub) * half
+                    walk(left, ua, um, va, vb, depth + 1)
+                    walk(right, um, ub, va, vb, depth + 1)
+                else:
+                    left, right = _split_patch_v_half(hp)
+                    vm = (va + vb) * half
+                    walk(left, ua, ub, va, vm, depth + 1)
+                    walk(right, ua, ub, vm, vb, depth + 1)
+                return
+        leaves.append(_OffsetPatchNode(hp, ua, ub, va, vb, bounds, s_min, depth))
+
+    walk(hp0, Fraction(u0), Fraction(u1), Fraction(v0), Fraction(v1), 0)
+    return leaves
+
+
+def _periodic_intervals(lo, hi, dom0, period):
+    """Map `[lo, hi]` into 1 or 2 intervals inside `[dom0, dom0 + period]` when periodic."""
+    if period is None:
+        return ((lo, hi),), False
+    if hi - lo >= period:
+        return ((dom0, dom0 + period),), True
+    shift = math.floor((lo - dom0) / period) * period
+    a, b = lo - shift, hi - shift
+    if b <= dom0 + period:
+        return ((a, b),), False
+    return ((a, dom0 + period), (dom0, b - period)), True
+
+
+class _OffsetSurfaceBounds:
+    """Certified local and global derivative bounds for `GeomAbs_OffsetSurface`
+    over a B-spline or Bezier basis surface."""
+
+    def __init__(self, leaves, is_rational, c0_u, c0_v, domain, periods, abs_offset):
+        self.leaves = tuple(leaves)
+        self._is_rational = is_rational
+        self.c0_u = tuple(sorted(c0_u))
+        self.c0_v = tuple(sorted(c0_v))
+        self.domain = tuple(float(x) for x in domain)
+        self.periods = periods
+        self._abs_offset = abs_offset
+        w = tuple(max(leaf.bounds[k] for leaf in self.leaves) for k in range(5))
+        self.whole = (w[0], w[1], 0.0, 0.0, 0.0, 'lipschitz') if (self.c0_u or self.c0_v) else w
+
+    def _ensure_children(self, node, split_u):
+        if node.children is not None:
+            return node.children
+        half = Fraction(1, 2)
+        if split_u:
+            l_hp, r_hp = _split_patch_u_half(node.hp)
+            um = (node.fu0 + node.fu1) * half
+            specs = ((l_hp, node.fu0, um, node.fv0, node.fv1), (r_hp, um, node.fu1, node.fv0, node.fv1))
+        else:
+            l_hp, r_hp = _split_patch_v_half(node.hp)
+            vm = (node.fv0 + node.fv1) * half
+            specs = ((l_hp, node.fu0, node.fu1, node.fv0, vm), (r_hp, node.fu0, node.fu1, vm, node.fv1))
+        kids = []
+        for ch_hp, fu0, fu1, fv0, fv1 in specs:
+            s_c, _, _, _, _, b_c = _patch_offset_eval(
+                ch_hp, fu1 - fu0, fv1 - fv0, self._is_rational, self._abs_offset, min_s=node.s_min
+            )
+            b_use = tuple(min(b_c[k], node.bounds[k]) for k in range(5)) if b_c is not None else node.bounds
+            kids.append(_OffsetPatchNode(ch_hp, fu0, fu1, fv0, fv1, b_use, max(node.s_min, s_c), node.depth + 1))
+        node.children = tuple(kids)
+        return node.children
+
+    def _query_node(self, node, a, b, c, d, du, dv, kinked, limit, max_depth):
+        nb = node.bounds
+        if limit is not None:
+            est = (
+                (nb[0] * du + nb[1] * dv) / 2
+                if kinked
+                else (nb[2] * du * du + 2 * nb[3] * du * dv + nb[4] * dv * dv) / 8
+            )
+            if est <= limit:
+                return nb
+        span_u = node.u1 - node.u0
+        span_v = node.v1 - node.v0
+        can_u = span_u > 2.0 * du and (a > node.u0 or b < node.u1)
+        can_v = span_v > 2.0 * dv and (c > node.v0 or d < node.v1)
+        if node.depth >= max_depth or not (can_u or can_v):
+            return nb
+        if node.children is None:
+            if can_u and can_v:
+                split_u = (nb[2] * span_u * span_u) >= (nb[4] * span_v * span_v)
+            else:
+                split_u = can_u
+            kids = self._ensure_children(node, split_u)
+        else:
+            kids = node.children
+        acc = None
+        for child in kids:
+            if (child.u1 > a and child.u0 < b if b > a else child.u1 >= a and child.u0 <= b) and (
+                child.v1 > c and child.v0 < d if d > c else child.v1 >= c and child.v0 <= d
+            ):
+                cb = self._query_node(child, a, b, c, d, du, dv, kinked, limit, max_depth)
+                if acc is None:
+                    acc = list(cb)
+                else:
+                    for k in range(5):
+                        if cb[k] > acc[k]:
+                            acc[k] = cb[k]
+        return nb if acc is None else tuple(acc)
+
+    def _box_bounds(self, a, b, c, d, du, dv, limit):
+        du0, du1, dv0, dv1 = self.domain
+        if b < du0 or a > du1 or d < dv0 or c > dv1:
+            return self.whole
+        a, b = max(a, du0), min(b, du1)
+        c, d = max(c, dv0), min(d, dv1)
+        selected = [
+            leaf
+            for leaf in self.leaves
+            if (leaf.u1 > a and leaf.u0 < b if b > a else leaf.u1 >= a and leaf.u0 <= b)
+            and (leaf.v1 > c and leaf.v0 < d if d > c else leaf.v1 >= c and leaf.v0 <= d)
+        ]
+        if not selected:
+            selected = [leaf for leaf in self.leaves if leaf.u1 >= a and leaf.u0 <= b and leaf.v1 >= c and leaf.v0 <= d]
+        if not selected:
+            return self.whole
+        kinked = any(a < k < b for k in self.c0_u) or any(c < k < d for k in self.c0_v)
+        max_depth = max(leaf.depth for leaf in selected) + _OFFSET_SURF_LOCAL_DEPTH
+        acc = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for leaf in selected:
+            b_use = self._query_node(leaf, a, b, c, d, du, dv, kinked, limit, max_depth)
+            for k in range(5):
+                if b_use[k] > acc[k]:
+                    acc[k] = b_use[k]
+        return (acc[0], acc[1], 0.0, 0.0, 0.0, 'lipschitz') if kinked else tuple(acc)
+
+    def local(self, u0, u1, v0, v1, limit=None):
+        lo_u, hi_u = (u0, u1) if u0 <= u1 else (u1, u0)
+        lo_v, hi_v = (v0, v1) if v0 <= v1 else (v1, v0)
+        du, dv = hi_u - lo_u, hi_v - lo_v
+        u_pieces, u_wrap = _periodic_intervals(lo_u, hi_u, self.domain[0], self.periods[0])
+        v_pieces, v_wrap = _periodic_intervals(lo_v, hi_v, self.domain[2], self.periods[1])
+        kinked = False
+        if u_wrap and self.periods[0] is not None:
+            dom0, per = self.domain[0], self.periods[0]
+            tol = 4 * math.ulp(max(abs(dom0), abs(dom0 + per), per))
+            kinked = kinked or any(abs(k - dom0) <= tol or abs(k - (dom0 + per)) <= tol for k in self.c0_u)
+        if v_wrap and self.periods[1] is not None:
+            dom0, per = self.domain[2], self.periods[1]
+            tol = 4 * math.ulp(max(abs(dom0), abs(dom0 + per), per))
+            kinked = kinked or any(abs(k - dom0) <= tol or abs(k - (dom0 + per)) <= tol for k in self.c0_v)
+        acc = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for ua, ub in u_pieces:
+            for va, vb in v_pieces:
+                b = self._box_bounds(ua, ub, va, vb, du, dv, limit)
+                if len(b) > 5 and b[5] == 'lipschitz':
+                    kinked = True
+                for k in range(5):
+                    if b[k] > acc[k]:
+                        acc[k] = b[k]
+        return (acc[0], acc[1], 0.0, 0.0, 0.0, 'lipschitz') if kinked else tuple(acc)
+
+    def clamp(self, uv):
+        u, v = uv
+        if self.periods[0] is None:
+            u = min(max(u, self.domain[0]), self.domain[1])
+        if self.periods[1] is None:
+            v = min(max(v, self.domain[2]), self.domain[3])
+        return (u, v)
+
+
+def _rev_offset_arc_eval(hp, span, origin_f, unit_axis, abs_offset, min_s=None):
+    """Certified bounds `(r_off, g_v, r_off, g_v, g_vv)` on one exact rational
+    Bezier meridian arc of `Geom_OffsetSurface(Geom_SurfaceOfRevolution(...))`."""
+    from ._offset_curve import _local_derivatives, _split_exact_hp
+
+    shifted, weights, (_, n1, n2, n3), (_, w1, w2, w3) = _local_derivatives(hp, span, 3, center=True)
+    w_min = min(weights)
+    if w_min <= 0.0:
+        raise ValueError('GeomAbs_OffsetSurface: revolution meridian weights must be positive')
+    rels = [tuple(float(wp[k] / w - origin_f[k]) for k in range(3)) for wp, w in hp]
+    scale_r = max((_norm(rel) for rel in rels), default=0.0)
+    r_max = max((_perp_norm(rel, unit_axis) for rel in rels), default=0.0)
+    r_max = r_max * (1.0 + 1e-12) + 16.0 * math.ulp(max(1.0, scale_r))
+    radius = max((_norm(p) for p in shifted), default=0.0)
+    radius_perp = max((_perp_norm(p, unit_axis) for p in shifted), default=0.0)
+
+    g = 1.0 + 1e-12
+    w1m = max((abs(x[0]) for x in w1), default=0.0)
+    w2m = max((abs(x[0]) for x in w2), default=0.0)
+    w3m = max((abs(x[0]) for x in w3), default=0.0)
+    m1 = ((max(map(_norm, n1), default=0.0) + w1m * radius) / w_min) * g
+    m2 = ((max(map(_norm, n2), default=0.0) + w2m * radius + 2.0 * w1m * m1) / w_min) * g
+    m3 = ((max(map(_norm, n3), default=0.0) + w3m * radius + 3.0 * w2m * m1 + 3.0 * w1m * m2) / w_min) * g
+    r1 = min(m1, ((max((_perp_norm(v, unit_axis) for v in n1), default=0.0) + w1m * radius_perp) / w_min) * g)
+    r2 = min(
+        m2,
+        ((max((_perp_norm(v, unit_axis) for v in n2), default=0.0) + w2m * radius_perp + 2.0 * w1m * r1) / w_min) * g,
+    )
+
+    # N0(v) = (a x r(v)) x C'(v): |N0'| <= r1*m1 + r_max*m2, |N0''| <= r2*m1 + 2*r1*m2 + r_max*m3.
+    dn1 = (r1 * m1 + r_max * m2) * g
+    dn2 = (r2 * m1 + 2.0 * r1 * m2 + r_max * m3) * g
+
+    # Exact midpoint N0(1/2) via de Casteljau.
+    half = Fraction(1, 2)
+    _, right = _split_exact_hp(hp, half)
+    p0, w0 = right[0]
+    c_mid = tuple(p0[k] / w0 for k in range(3))
+    deg = len(right) - 1
+    p1, w1_p = right[1]
+    scale = deg * (w1_p / w0) / (span * half)
+    c1_mid = tuple(float(scale * (p1[k] / w1_p - c_mid[k])) for k in range(3))
+    rel_mid = tuple(float(c_mid[k] - origin_f[k]) for k in range(3))
+    n_mid = _norm(_cross3(_cross3(unit_axis, rel_mid), c1_mid))
+
+    # Endpoint singularity fast-fail.
+    if min_s is None:
+        for idx, idx_n, sgn in ((0, 1, 1), (len(hp) - 1, len(hp) - 2, -1)):
+            pe, we = hp[idx]
+            pn, wn = hp[idx_n]
+            ce = tuple(pe[k] / we for k in range(3))
+            sc_e = sgn * (len(hp) - 1) * (wn / we) / span
+            c1_e = tuple(float(sc_e * (pn[k] / wn - ce[k])) for k in range(3))
+            rel_e = tuple(float(ce[k] - origin_f[k]) for k in range(3))
+            ne = _norm(_cross3(_cross3(unit_axis, rel_e), c1_e))
+            if ne <= 1e-14 * max(1.0, r_max * m1):
+                raise ValueError(
+                    'GeomAbs_OffsetSurface: cannot certify positive revolution normal norm '
+                    '(meridian meets axis or tangent vanishes)'
+                )
+
+    n_var = 0.5 * dn1 * float(span)
+    s_loc = n_mid - n_var - 16.0 * math.ulp(max(1.0, n_mid, n_var))
+    s_use = max(s_loc, min_s) if min_s is not None else s_loc
+    n_scale = max(n_mid, r_max * m1)
+    if s_use <= 0.0 or (min_s is None and s_use <= 1e-12 * n_scale):
+        return s_use, n_mid, n_scale, None
+    s_safe = s_use * (1.0 - 1e-12)
+    u1 = dn1 / s_safe
+    u2 = math.hypot(dn2 / s_safe + u1 * u1, u1 * u1)
+    r_off = (r_max + abs_offset) * g
+    g_v = (m1 + abs_offset * u1) * g
+    g_vv = (m2 + abs_offset * u2) * g
+    bounds = (r_off, g_v, r_off, g_v, g_vv)
+    if not all(math.isfinite(x) for x in bounds):
+        raise ValueError('GeomAbs_OffsetSurface: nonfinite revolution offset derivative bound')
+    return s_safe, n_mid, n_scale, bounds
+
+
+class _OffsetRevSpanNode:
+    """Dyadic 1D meridian span node in `_OffsetSurfaceRevolutionBounds`, split lazily at `1/2`."""
+
+    __slots__ = ('hp', 'fv0', 'fv1', 'v0', 'v1', 'bounds', 's_min', 'depth', 'children')
+
+    def __init__(self, hp, fv0, fv1, bounds, s_min, depth):
+        self.hp = hp
+        self.fv0 = fv0
+        self.fv1 = fv1
+        self.v0 = float(fv0)
+        self.v1 = float(fv1)
+        self.bounds = bounds
+        self.s_min = s_min
+        self.depth = depth
+        self.children = None
+
+
+class _OffsetSurfaceRevolutionBounds:
+    """Certified local and global derivative bounds for `GeomAbs_OffsetSurface`
+    over a `GeomAbs_SurfaceOfRevolution`."""
+
+    def __init__(self, spans, c0_knots, v_domain, v_period, origin_f, unit_axis, abs_offset):
+        self.spans = tuple(spans)
+        self._starts = [s.v0 for s in self.spans]
+        self._ends = [s.v1 for s in self.spans]
+        self.c0_knots = tuple(sorted(c0_knots))
+        self.domain = (0.0, math.tau, float(v_domain[0]), float(v_domain[1]))
+        self.periods = (math.tau, v_period)
+        self._origin_f = origin_f
+        self._unit_axis = unit_axis
+        self._abs_offset = abs_offset
+        w = tuple(max(s.bounds[k] for s in self.spans) for k in range(5))
+        self.whole = (w[0], w[1], 0.0, 0.0, 0.0, 'lipschitz') if self.c0_knots else w
+
+    def _ensure_children(self, node):
+        if node.children is not None:
+            return node.children
+
+        half = Fraction(1, 2)
+        l_hp, r_hp = _split_half_hp(node.hp)
+        vm = (node.fv0 + node.fv1) * half
+        kids = []
+        for ch_hp, fv0, fv1 in ((l_hp, node.fv0, vm), (r_hp, vm, node.fv1)):
+            s_c, _, _, b_c = _rev_offset_arc_eval(
+                ch_hp, fv1 - fv0, self._origin_f, self._unit_axis, self._abs_offset, min_s=node.s_min
+            )
+            b_use = tuple(min(b_c[k], node.bounds[k]) for k in range(5)) if b_c is not None else node.bounds
+            kids.append(_OffsetRevSpanNode(ch_hp, fv0, fv1, b_use, max(node.s_min, s_c), node.depth + 1))
+        node.children = tuple(kids)
+        return node.children
+
+    def _query_node(self, node, a, b, du, dv, kinked, limit, max_depth):
+        nb = node.bounds
+        if limit is not None:
+            est = (
+                (nb[0] * du + nb[1] * dv) / 2
+                if kinked
+                else (nb[2] * du * du + 2 * nb[3] * du * dv + nb[4] * dv * dv) / 8
+            )
+            if est <= limit:
+                return nb
+        if (
+            node.hp is None
+            or node.depth >= max_depth
+            or (node.v1 - node.v0) <= 2.0 * dv
+            or not (a > node.v0 or b < node.v1)
+        ):
+            return nb
+        kids = self._ensure_children(node)
+        acc = None
+        for child in kids:
+            if child.v1 > a and child.v0 < b if b > a else child.v1 >= a and child.v0 <= b:
+                cb = self._query_node(child, a, b, du, dv, kinked, limit, max_depth)
+                if acc is None:
+                    acc = list(cb)
+                else:
+                    for k in range(5):
+                        if cb[k] > acc[k]:
+                            acc[k] = cb[k]
+        return nb if acc is None else tuple(acc)
+
+    def _span_bounds(self, a, b, du, dv, limit):
+        from bisect import bisect_left, bisect_right
+
+        dom0, dom1 = self.domain[2], self.domain[3]
+        if b < dom0 or a > dom1:
+            return self.whole
+        a, b = max(a, dom0), min(b, dom1)
+        if b > a:
+            i0 = min(bisect_right(self._ends, a), len(self.spans) - 1)
+            i1 = max(i0 + 1, min(bisect_left(self._starts, b), len(self.spans)))
+        else:
+            i0 = min(bisect_left(self._ends, a), len(self.spans) - 1)
+            i1 = i0 + 1
+        kinked = any(a < k < b for k in self.c0_knots)
+        selected = self.spans[i0:i1]
+        max_depth = max(s.depth for s in selected) + _OFFSET_REV_LOCAL_DEPTH
+        acc = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for node in selected:
+            b_use = self._query_node(node, a, b, du, dv, kinked, limit, max_depth)
+            for k in range(5):
+                if b_use[k] > acc[k]:
+                    acc[k] = b_use[k]
+        return (acc[0], acc[1], 0.0, 0.0, 0.0, 'lipschitz') if kinked else tuple(acc)
+
+    def local(self, u0, u1, v0, v1, limit=None):
+        du = abs(u1 - u0)
+        lo, hi = (v0, v1) if v0 <= v1 else (v1, v0)
+        dv = hi - lo
+        v_pieces, wrapped = _periodic_intervals(lo, hi, self.domain[2], self.periods[1])
+        kinked = False
+        if wrapped and self.periods[1] is not None:
+            dom0, per = self.domain[2], self.periods[1]
+            tol = 4 * math.ulp(max(abs(dom0), abs(dom0 + per), per))
+            kinked = any(abs(k - dom0) <= tol or abs(k - (dom0 + per)) <= tol for k in self.c0_knots)
+        acc = [0.0, 0.0, 0.0, 0.0, 0.0]
+        for va, vb in v_pieces:
+            b = self._span_bounds(va, vb, du, dv, limit)
+            if len(b) > 5 and b[5] == 'lipschitz':
+                kinked = True
+            for k in range(5):
+                if b[k] > acc[k]:
+                    acc[k] = b[k]
+        return (acc[0], acc[1], 0.0, 0.0, 0.0, 'lipschitz') if kinked else tuple(acc)
+
+    def clamp(self, uv):
+        u, v = uv
+        if self.periods[1] is None:
+            v = min(max(v, self.domain[2]), self.domain[3])
+        return (u, v)
+
+
+def _offset_revolution_bounds(adaptor, basis, offset, cancel=None):
+    from OCP.GeomAbs import (
+        GeomAbs_BezierCurve,
+        GeomAbs_BSplineCurve,
+        GeomAbs_Circle,
+        GeomAbs_Ellipse,
+        GeomAbs_Hyperbola,
+        GeomAbs_Line,
+        GeomAbs_Parabola,
+    )
+    from OCP.gp import gp_Pnt, gp_Vec
+
+    origin, unit_axis = _revolution_axis(basis)
+    origin_f = tuple(Fraction(c) for c in origin)
+    curve = basis.BasisCurve()
+    ckind = curve.GetType()
+    abs_offset = abs(offset)
+    v0, v1 = _finite_v_bounds(adaptor)
+    half = Fraction(1, 2)
+
+    if ckind in (GeomAbs_BezierCurve, GeomAbs_BSplineCurve):
+        from ._offset_curve import _arc_to_exact_hp, _bspline_canonical_arcs, _clip_canonical_arcs
+
+        if ckind == GeomAbs_BezierCurve:
+            arc = curve.Bezier()
+            k0, k1 = arc.FirstParameter(), arc.LastParameter()
+            hp, is_rat = _arc_to_exact_hp(arc)
+            raw_arcs = [(hp, is_rat, k0, k1)]
+            v_period = None
+            c0 = []
+            lo_dom, hi_dom = max(k0, v0), min(k1, v1)
+            if hi_dom > lo_dom and (lo_dom > k0 or hi_dom < k1):
+                raw_arcs = _clip_canonical_arcs(raw_arcs, None, k0, lo_dom, hi_dom)
+                v_domain = (lo_dom, hi_dom)
+            else:
+                v_domain = (k0, k1)
+        else:
+            spline = curve.BSpline()
+            deg = spline.Degree()
+            raw_arcs, v_period, u_first = _bspline_canonical_arcs(spline, 3)
+            first_knot = 1 if v_period is not None else 2
+            raw_c0 = [spline.Knot(i) for i in range(first_knot, spline.NbKnots()) if spline.Multiplicity(i) >= deg]
+            c0 = [spline.Knot(i) for i in range(first_knot, spline.NbKnots()) if spline.Multiplicity(i) == deg - 1]
+            if v_period is not None:
+                if raw_c0:
+                    raise ValueError(
+                        'GeomAbs_OffsetSurface: basis revolution B-spline meridian has a C0 knot '
+                        '(normal is discontinuous)'
+                    )
+                v_domain = (u_first, u_first + v_period)
+            else:
+                dom0, dom1 = spline.FirstParameter(), spline.LastParameter()
+                lo_dom, hi_dom = max(dom0, v0), min(dom1, v1)
+                if hi_dom > lo_dom and (lo_dom > dom0 or hi_dom < dom1):
+                    raw_arcs = _clip_canonical_arcs(raw_arcs, None, dom0, lo_dom, hi_dom)
+                    v_domain = (lo_dom, hi_dom)
+                else:
+                    v_domain = (dom0, dom1)
+                if any(v_domain[0] < k < v_domain[1] for k in raw_c0):
+                    raise ValueError(
+                        'GeomAbs_OffsetSurface: basis revolution B-spline meridian has a C0 knot '
+                        '(normal is discontinuous)'
+                    )
+                c0 = [k for k in c0 if v_domain[0] < k < v_domain[1]]
+
+        spans = []
+        budget = [_OFFSET_SURF_SPLIT_BUDGET]
+
+        def subdiv(hp, a, b, depth):
+            _check_cancel(cancel)
+            span = b - a
+            s_min, n_mid, n_scale, bounds = _rev_offset_arc_eval(hp, span, origin_f, unit_axis, abs_offset)
+            if n_mid <= 1e-14 * max(1.0, n_scale):
+                raise ValueError(
+                    'GeomAbs_OffsetSurface: cannot certify positive revolution normal norm '
+                    '(meridian meets axis or tangent vanishes)'
+                )
+            need_cert = bounds is None
+            need_tight = (not need_cert) and depth < _OFFSET_REV_TIGHTEN_DEPTH and s_min < 0.75 * n_mid
+            if need_cert or need_tight:
+                if depth >= _OFFSET_REV_MAX_DEPTH or budget[0] <= 0:
+                    if need_cert:
+                        raise ValueError(
+                            'GeomAbs_OffsetSurface: cannot certify positive revolution normal norm '
+                            '(meridian meets axis or tangent vanishes)'
+                        )
+                else:
+                    budget[0] -= 1
+                    left, right = _split_half_hp(hp)
+                    mid = (a + b) * half
+                    subdiv(left, a, mid, depth + 1)
+                    subdiv(right, mid, b, depth + 1)
+                    return
+            spans.append(_OffsetRevSpanNode(hp, a, b, bounds, s_min, depth))
+
+        for hp, _rat, k0, k1 in raw_arcs:
+            subdiv(hp, Fraction(k0), Fraction(k1), 0)
+        return _OffsetSurfaceRevolutionBounds(spans, c0, v_domain, v_period, origin_f, unit_axis, abs_offset)
+
+    # Analytic meridians on finite face [v0, v1].
+    if ckind not in (GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse, GeomAbs_Parabola, GeomAbs_Hyperbola):
+        raise ValueError(f'no parametric interpolation bound for CAD offset revolution meridian {ckind}')
+    if v1 <= v0:
+        raise ValueError('GeomAbs_OffsetSurface: degenerate revolution parameter interval')
+
+    def analytic_d3(va, vb):
+        if ckind == GeomAbs_Line:
+            return 1.0, 0.0, 0.0
+        if ckind == GeomAbs_Circle:
+            rad = curve.Circle().Radius()
+            if not (math.isfinite(rad) and rad > 0.0):
+                raise ValueError('GeomAbs_OffsetSurface: invalid circle meridian')
+            return rad, rad, rad
+        if ckind == GeomAbs_Ellipse:
+            rad = curve.Ellipse().MajorRadius()
+            if not (math.isfinite(rad) and rad > 0.0):
+                raise ValueError('GeomAbs_OffsetSurface: invalid ellipse meridian')
+            return rad, rad, rad
+        far = max(abs(va), abs(vb))
+        if ckind == GeomAbs_Parabola:
+            focal = curve.Parabola().Focal()
+            if not (math.isfinite(focal) and focal > 0.0):
+                raise ValueError('GeomAbs_OffsetSurface: invalid parabola meridian')
+            return math.hypot(far / (2.0 * focal), 1.0), 1.0 / (2.0 * focal), 0.0
+        a_rad, b_rad = curve.Hyperbola().MajorRadius(), curve.Hyperbola().MinorRadius()
+        if not (math.isfinite(a_rad) and math.isfinite(b_rad) and a_rad > 0.0 and b_rad > 0.0):
+            raise ValueError('GeomAbs_OffsetSurface: invalid hyperbola meridian')
+        sinh, cosh = (math.sinh(far), math.cosh(far)) if far < 700 else (math.inf, math.inf)
+        sp = math.hypot(a_rad * sinh, b_rad * cosh)
+        ac = math.hypot(a_rad * cosh, b_rad * sinh)
+        return sp, ac, sp
+
+    spans = []
+    budget = [_OFFSET_SURF_SPLIT_BUDGET]
+    g = 1.0 + 1e-12
+
+    def subdiv_analytic(a, b, depth):
+        _check_cancel(cancel)
+        m1, m2, m3 = analytic_d3(a, b)
+        if not (math.isfinite(m1) and math.isfinite(m2) and math.isfinite(m3)):
+            raise ValueError(f'no derivative bound for an endless CAD offset revolution meridian {ckind}')
+        m1, m2, m3 = m1 * g, m2 * g, m3 * g
+        mid = 0.5 * (a + b)
+        pm, d1m = gp_Pnt(), gp_Vec()
+        curve.D1(mid, pm, d1m)
+        rel_mid = tuple(c - o for c, o in zip(pm.Coord(), origin))
+        r_mid = _perp_norm(rel_mid, unit_axis)
+        r_max = (r_mid + 0.5 * m1 * (b - a)) * g + 16.0 * math.ulp(max(1.0, _norm(pm.Coord()), _norm(origin)))
+        dn1 = (m1 * m1 + r_max * m2) * g
+        dn2 = (3.0 * m1 * m2 + r_max * m3) * g
+        n_mid = _norm(_cross3(_cross3(unit_axis, rel_mid), d1m.Coord()))
+        n_var = 0.5 * dn1 * (b - a)
+        s_min = n_mid - n_var - 16.0 * math.ulp(max(1.0, n_mid, n_var))
+        n_scale = max(n_mid, r_max * m1)
+        need_cert = s_min <= 0.0 or s_min <= 1e-12 * n_scale
+        need_tight = (not need_cert) and depth < _OFFSET_REV_TIGHTEN_DEPTH and s_min < 0.75 * n_mid
+        if need_cert or need_tight:
+            if depth >= _OFFSET_REV_MAX_DEPTH or budget[0] <= 0:
+                if need_cert:
+                    raise ValueError(
+                        'GeomAbs_OffsetSurface: cannot certify positive revolution normal norm '
+                        '(meridian meets axis or tangent vanishes)'
+                    )
+            else:
+                budget[0] -= 1
+                subdiv_analytic(a, mid, depth + 1)
+                subdiv_analytic(mid, b, depth + 1)
+                return
+        s_safe = s_min * (1.0 - 1e-12)
+        u1 = dn1 / s_safe
+        u2 = math.hypot(dn2 / s_safe + u1 * u1, u1 * u1)
+        r_off = (r_max + abs_offset) * g
+        g_v = (m1 + abs_offset * u1) * g
+        g_vv = (m2 + abs_offset * u2) * g
+        spans.append(_OffsetRevSpanNode(None, Fraction(a), Fraction(b), (r_off, g_v, r_off, g_v, g_vv), s_safe, depth))
+
+    subdiv_analytic(v0, v1, 0)
+    return _OffsetSurfaceRevolutionBounds(spans, (), (v0, v1), None, origin_f, unit_axis, abs_offset)
+
+
+def _offset_surface_bounds(adaptor, cancel=None):
+    """Structured local bounds for `GeomAbs_OffsetSurface` on non-analytic bases
+    (B-spline, Bezier, Extrusion, Revolution); None for analytic bases."""
+    from OCP.GeomAbs import (
+        GeomAbs_BezierSurface,
+        GeomAbs_BSplineSurface,
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_SurfaceOfExtrusion,
+        GeomAbs_SurfaceOfRevolution,
+        GeomAbs_Torus,
+    )
+    from OCP.GeomConvert import GeomConvert_BSplineSurfaceToBezierSurface
+
+    offset, trsf_neg = _offset_params(adaptor)
+    basis = adaptor.BasisSurface()
+    bkind = basis.GetType()
+    if offset == 0.0:
+        return _spline_bounds(basis, cancel=cancel)
+    if bkind in (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_Torus):
+        return None
+    if bkind == GeomAbs_SurfaceOfExtrusion:
+        from OCP.Geom import Geom_OffsetCurve
+        from OCP.GeomAdaptor import GeomAdaptor_Curve
+        from ._offset_curve import _OffsetExtrusionBounds, offset_curve_bounds
+
+        u0, u1, v0, v1 = _finite_uv_box(adaptor, 'offset extrusion')
+        if v1 <= v0:
+            v0, v1 = v0 - 1.0, v1 + 1.0
+        else:
+            v0, v1 = v0 - (v1 - v0), v1 + (v1 - v0)
+        bcurve = basis.BasisCurve()
+        signed_offset = -offset if trsf_neg else offset
+        oc = Geom_OffsetCurve(bcurve.Curve(), signed_offset, basis.Direction())
+        oc_adaptor = GeomAdaptor_Curve(oc, u0, u1)
+        return _OffsetExtrusionBounds(offset_curve_bounds(oc_adaptor, 3), v0, v1)
+    if bkind == GeomAbs_SurfaceOfRevolution:
+        return _offset_revolution_bounds(adaptor, basis, offset, cancel=cancel)
+    if bkind == GeomAbs_BezierSurface:
+        patch = basis.Bezier()
+        bu0, bu1, bv0, bv1 = patch.Bounds()
+        hp, is_rat = _patch_to_exact_hp(patch)
+        fu0, fu1, fv0, fv1 = _finite_uv_box(adaptor, 'offset Bezier surface')
+        u_lo, u_hi = max(bu0, fu0), min(bu1, fu1)
+        v_lo, v_hi = max(bv0, fv0), min(bv1, fv1)
+        if not (u_hi > u_lo):
+            u_lo, u_hi = bu0, bu1
+        if not (v_hi > v_lo):
+            v_lo, v_hi = bv0, bv1
+        if u_lo > bu0 or u_hi < bu1 or v_lo > bv0 or v_hi < bv1:
+            hp = _segment_patch_exact(hp, bu0, bu1, bv0, bv1, u_lo, u_hi, v_lo, v_hi)
+        budget = [_OFFSET_SURF_SPLIT_BUDGET]
+        leaves = _subdivide_offset_patch(hp, u_lo, u_hi, v_lo, v_hi, is_rat, abs(offset), cancel, budget)
+        return _OffsetSurfaceBounds(leaves, is_rat, (), (), (u_lo, u_hi, v_lo, v_hi), (None, None), abs(offset))
+    if bkind != GeomAbs_BSplineSurface:
+        raise ValueError(f'no parametric interpolation bound for CAD offset surface on {bkind}')
+
+    spline = basis.BSpline()
+    periods = (
+        spline.UPeriod() if spline.IsUPeriodic() else None,
+        spline.VPeriod() if spline.IsVPeriodic() else None,
+    )
+    u_deg, v_deg = spline.UDegree(), spline.VDegree()
+    u_first_k = 1 if periods[0] is not None else 2
+    v_first_k = 1 if periods[1] is not None else 2
+    raw_u_c0 = [spline.UKnot(i) for i in range(u_first_k, spline.NbUKnots()) if spline.UMultiplicity(i) >= u_deg]
+    raw_v_c0 = [spline.VKnot(i) for i in range(v_first_k, spline.NbVKnots()) if spline.VMultiplicity(i) >= v_deg]
+    c0_u = [spline.UKnot(i) for i in range(u_first_k, spline.NbUKnots()) if spline.UMultiplicity(i) == u_deg - 1]
+    c0_v = [spline.VKnot(i) for i in range(v_first_k, spline.NbVKnots()) if spline.VMultiplicity(i) == v_deg - 1]
+    if periods != (None, None):
+        from OCP.Geom import Geom_BSplineSurface
+
+        spline = spline.Copy()
+        if not isinstance(spline, Geom_BSplineSurface):
+            raise ValueError('CAD B-spline surface copy failed')
+        if periods[0] is not None:
+            spline.SetUNotPeriodic()
+        if periods[1] is not None:
+            spline.SetVNotPeriodic()
+    converter = GeomConvert_BSplineSurfaceToBezierSurface(spline)
+    nu, nv = converter.NbUPatches(), converter.NbVPatches()
+    if nu < 1 or nv < 1:
+        raise ValueError('GeomAbs_OffsetSurface: basis B-spline surface has no Bezier patches')
+    uk, vk = _real_array(1, nu + 1), _real_array(1, nv + 1)
+    converter.UKnots(uk)
+    converter.VKnots(vk)
+    uknots = [uk.Value(i) for i in range(1, nu + 2)]
+    vknots = [vk.Value(i) for i in range(1, nv + 2)]
+
+    fu0, fu1, fv0, fv1 = _finite_uv_box(adaptor, 'offset B-spline surface')
+    if periods[0] is None:
+        u_lo, u_hi = max(uknots[0], fu0), min(uknots[-1], fu1)
+        if not (u_hi > u_lo):
+            u_lo, u_hi = uknots[0], uknots[-1]
+        if any(u_lo < k < u_hi for k in raw_u_c0):
+            raise ValueError('GeomAbs_OffsetSurface: basis B-spline surface has a C0 U-knot (normal is discontinuous)')
+        c0_u = [k for k in c0_u if u_lo < k < u_hi]
+    else:
+        if raw_u_c0:
+            raise ValueError('GeomAbs_OffsetSurface: basis B-spline surface has a C0 U-knot (normal is discontinuous)')
+        u_lo, u_hi = uknots[0], uknots[-1]
+    if periods[1] is None:
+        v_lo, v_hi = max(vknots[0], fv0), min(vknots[-1], fv1)
+        if not (v_hi > v_lo):
+            v_lo, v_hi = vknots[0], vknots[-1]
+        if any(v_lo < k < v_hi for k in raw_v_c0):
+            raise ValueError('GeomAbs_OffsetSurface: basis B-spline surface has a C0 V-knot (normal is discontinuous)')
+        c0_v = [k for k in c0_v if v_lo < k < v_hi]
+    else:
+        if raw_v_c0:
+            raise ValueError('GeomAbs_OffsetSurface: basis B-spline surface has a C0 V-knot (normal is discontinuous)')
+        v_lo, v_hi = vknots[0], vknots[-1]
+
+    is_rat = bool(spline.IsURational() or spline.IsVRational())
+    leaves = []
+    budget = [_OFFSET_SURF_SPLIT_BUDGET]
+    for i in range(1, nu + 1):
+        ku0, ku1 = uknots[i - 1], uknots[i]
+        if ku1 <= u_lo or ku0 >= u_hi:
+            continue
+        pa_u, pb_u = max(ku0, u_lo), min(ku1, u_hi)
+        for j in range(1, nv + 1):
+            kv0, kv1 = vknots[j - 1], vknots[j]
+            if kv1 <= v_lo or kv0 >= v_hi:
+                continue
+            pa_v, pb_v = max(kv0, v_lo), min(kv1, v_hi)
+            hp, patch_rat = _patch_to_exact_hp(converter.Patch(i, j))
+            if pa_u > ku0 or pb_u < ku1 or pa_v > kv0 or pb_v < kv1:
+                hp = _segment_patch_exact(hp, ku0, ku1, kv0, kv1, pa_u, pb_u, pa_v, pb_v)
+            leaves.extend(
+                _subdivide_offset_patch(hp, pa_u, pb_u, pa_v, pb_v, is_rat or patch_rat, abs(offset), cancel, budget)
+            )
+    if not leaves:
+        raise ValueError('GeomAbs_OffsetSurface: face UV domain has no overlap with basis surface')
+    return _OffsetSurfaceBounds(leaves, is_rat, c0_u, c0_v, (u_lo, u_hi, v_lo, v_hi), periods, abs(offset))
+
+
+def _offset_surface_whole_bounds(adaptor, spline=None):
+    from OCP.GeomAbs import (
+        GeomAbs_Cone,
+        GeomAbs_Cylinder,
+        GeomAbs_Plane,
+        GeomAbs_Sphere,
+        GeomAbs_Torus,
+    )
+
+    offset, trsf_neg = _offset_params(adaptor)
+    if spline is not None:
+        return spline.whole
+    basis = adaptor.BasisSurface()
+    if offset == 0.0:
+        return _surface_bounds(basis)
+    bkind = basis.GetType()
+    g = 1.0 + 1e-12
+    if bkind == GeomAbs_Plane:
+        return 1.0, 1.0, 0.0, 0.0, 0.0
+    if bkind == GeomAbs_Cylinder:
+        cyl = basis.Cylinder()
+        base_r = cyl.Radius()
+        signed_offset = _signed_analytic_offset(offset, cyl.Position(), trsf_neg)
+        r_eff = base_r + signed_offset
+        if not (math.isfinite(base_r) and base_r > 0.0 and math.isfinite(r_eff) and r_eff > 0.0):
+            raise ValueError('GeomAbs_OffsetSurface: offset cylinder radius must stay positive')
+        r = r_eff * g
+        return r, 1.0, r, 0.0, 0.0
+    if bkind == GeomAbs_Sphere:
+        sph = basis.Sphere()
+        base_r = sph.Radius()
+        signed_offset = _signed_analytic_offset(offset, sph.Position(), trsf_neg)
+        r_eff = base_r + signed_offset
+        if not (math.isfinite(base_r) and base_r > 0.0 and math.isfinite(r_eff) and r_eff > 0.0):
+            raise ValueError('GeomAbs_OffsetSurface: offset sphere radius must stay positive')
+        r = r_eff * g
+        return r, r, r, r, r
+    if bkind == GeomAbs_Cone:
+        local = _analytic_offset_local(adaptor)
+        v0, v1 = adaptor.FirstVParameter(), adaptor.LastVParameter()
+        return local(v0, v1)
+    if bkind == GeomAbs_Torus:
+        torus = basis.Torus()
+        major, minor = torus.MajorRadius(), torus.MinorRadius()
+        signed_offset = _signed_analytic_offset(offset, torus.Position(), trsf_neg)
+        r_eff = minor + signed_offset
+        if not (
+            math.isfinite(major)
+            and math.isfinite(minor)
+            and major > 0.0
+            and minor > 0.0
+            and major > minor
+            and math.isfinite(r_eff)
+            and r_eff > 0.0
+        ):
+            raise ValueError('GeomAbs_OffsetSurface: offset torus requires regular basis (R > r) and r + d > 0')
+        rm = r_eff * g
+        total = (major + r_eff) * g
+        return total, rm, total, rm, rm
+    found = _offset_surface_bounds(adaptor)
+    if found is not None:
+        return found.whole
+    raise ValueError(f'no parametric interpolation bound for CAD offset surface on {bkind}')
+
+
 def _surface_bounds(adaptor, spline=None):
     """Bounds for |Fu|, |Fv|, |Fuu|, |Fuv|, |Fvv| in world coordinates.
 
@@ -722,11 +1975,14 @@ def _surface_bounds(adaptor, spline=None):
         GeomAbs_BSplineSurface,
         GeomAbs_BezierSurface,
         GeomAbs_OffsetCurve,
+        GeomAbs_OffsetSurface,
     )
 
     kind = adaptor.GetType()
     if kind in (GeomAbs_BSplineSurface, GeomAbs_BezierSurface):
         return (spline or _spline_bounds(adaptor)).whole
+    if kind == GeomAbs_OffsetSurface:
+        return _offset_surface_whole_bounds(adaptor, spline)
     if kind == GeomAbs_Plane:
         return 1.0, 1.0, 0.0, 0.0, 0.0
     if kind == GeomAbs_Cylinder:
@@ -776,11 +2032,13 @@ def _local_bounds(adaptor):
     apex: face-wide bounds there ask for facets far smaller than the surface
     needs (and, bisected, for facets below the numeric resolution).
     """
-    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Sphere, GeomAbs_SurfaceOfRevolution
+    from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_OffsetSurface, GeomAbs_Sphere, GeomAbs_SurfaceOfRevolution
 
     kind = adaptor.GetType()
     if kind == GeomAbs_SurfaceOfRevolution:
         return _analytic_revolution_local(adaptor, allow_none=True)
+    if kind == GeomAbs_OffsetSurface:
+        return _analytic_offset_local(adaptor, allow_none=True)
     if kind == GeomAbs_Sphere:
         # F = C + r (cos v cos u, cos v sin u, sin v):
         # |Fu| = |Fuu| = r |cos v|, |Fuv| = r |sin v|, |Fv| = |Fvv| = r.
@@ -2250,6 +3508,7 @@ def _seam_move_bound(adaptor, spline, bounds, du, dv, uv_box):
         GeomAbs_Circle,
         GeomAbs_Ellipse,
         GeomAbs_Line,
+        GeomAbs_OffsetSurface,
         GeomAbs_SurfaceOfExtrusion,
         GeomAbs_SurfaceOfRevolution,
     )
@@ -2258,11 +3517,18 @@ def _seam_move_bound(adaptor, spline, bounds, du, dv, uv_box):
     kind = adaptor.GetType()
     global_surfaces = (GeomAbs_Plane, GeomAbs_Cylinder, GeomAbs_Sphere, GeomAbs_Torus)
     global_bases = (GeomAbs_Line, GeomAbs_Circle, GeomAbs_Ellipse)
-    if kind in global_surfaces or (
-        kind == GeomAbs_SurfaceOfExtrusion and adaptor.BasisCurve().GetType() in global_bases
+    offset_bkind = adaptor.BasisSurface().GetType() if kind == GeomAbs_OffsetSurface else None
+    if (
+        kind in global_surfaces
+        or (kind == GeomAbs_SurfaceOfExtrusion and adaptor.BasisCurve().GetType() in global_bases)
+        or (kind == GeomAbs_OffsetSurface and spline is None and offset_bkind in global_surfaces)
     ):
         fu, fv = bounds[:2]  # Analytic first-derivative bounds hold globally on R^2.
-    elif kind == GeomAbs_Cone or (kind == GeomAbs_SurfaceOfRevolution and spline is None):
+    elif (
+        kind == GeomAbs_Cone
+        or (kind == GeomAbs_SurfaceOfRevolution and spline is None)
+        or (kind == GeomAbs_OffsetSurface and spline is None and offset_bkind == GeomAbs_Cone)
+    ):
         local = _local_bounds(adaptor)
         if local is None:
             return None
@@ -2273,7 +3539,12 @@ def _seam_move_bound(adaptor, spline, bounds, du, dv, uv_box):
     elif spline is not None:
         du0, du1, dv0, dv1 = spline.domain
         in_u = spline.periods[0] is not None or (du0 <= u0 and u1 <= du1)
-        in_v = kind == GeomAbs_SurfaceOfExtrusion or spline.periods[1] is not None or (dv0 <= v0 and v1 <= dv1)
+        in_v = (
+            kind == GeomAbs_SurfaceOfExtrusion
+            or offset_bkind == GeomAbs_SurfaceOfExtrusion
+            or spline.periods[1] is not None
+            or (dv0 <= v0 and v1 <= dv1)
+        )
         if not (in_u and in_v):
             return None
         fu, fv = spline.whole[:2]
@@ -2522,9 +3793,11 @@ def export_curved_solid(shape, *, max_error_mm, max_facets, source, cancel):
         _check_cancel(cancel)
         adaptor = BRepAdaptor_Surface(face.wrapped)
         try:
-            splines.append(_spline_bounds(adaptor))
+            splines.append(_spline_bounds(adaptor, cancel=cancel))
             surface_bounds.append(_surface_bounds(adaptor, splines[-1]))
         except ValueError as error:
+            if 'cancelled' in str(error):
+                raise
             raise ValueError(f'{name(index)}: {error}') from None
     seam_errors, straightened, seam_notes = _straighten_seams(faces, splines, surface_bounds, budget, cancel)
     # The kernel's triangulation is a seed that has to match every face's

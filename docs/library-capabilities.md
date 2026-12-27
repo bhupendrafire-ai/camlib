@@ -153,9 +153,10 @@ combinations and impossible dimensions are rejected before any motion.
 The CadQuery adapter exports planar faces (lines, circles, and bounded
 approximations of ellipses/B-splines) and surfaces made of planes, cylinders,
 cones, spheres, tori, extrusions, surfaces of revolution (with analytic,
-B-spline, Bezier, or offset-curve meridians), and B-spline and Bezier surfaces
-(polynomial or rational, periodic, with poles, trimmed). Load STEP/BREP in
-CadQuery first; camlib does not parse STEP.
+B-spline, Bezier, or offset-curve meridians), B-spline and Bezier surfaces
+(polynomial or rational, periodic, with poles, trimmed), and regular offset
+surfaces over those bases. Load STEP/BREP in CadQuery first; camlib does not
+parse STEP.
 
 A solid's mesh (`export_surface_mesh`) is watertight and comes with a proven
 `surface_error_mm` no larger than the `max_error_mm` asked for. For a spline
@@ -190,6 +191,16 @@ corner (no normal there), and one whose tangent comes parallel to the offset
 direction. A 30 x 20 mm spline pocket offset 2 mm takes 1.6 times the facets
 of the same pocket drawn on the spline itself (2,876 against 1,830 at
 0.005 mm).
+
+Offset surfaces are exported too (#815): `G(u, v) = F(u, v) + d n(u, v)` with
+exact closed-form bounds for planes, cylinders, spheres, cones and tori (refusing
+degenerate or inverted radii and apex crossings), reduction to offset curves for
+extrusions and 1D meridian subdivision for surfaces of revolution, and exact
+rational Bezier third-derivative bounds with a proven positive lower bound on
+`|F_u x F_v|` over dyadic sub-patches for B-spline and Bezier basis surfaces. A
+basis surface that is only C1 along a knot line gives an offset with a crease
+there, bounded by its first derivative across the crease; a C0 basis surface or
+one whose normal vanishes on the face is refused by name.
 
 What the adapter does with a spline solid, and reports in the mesh's `source`:
 
@@ -242,8 +253,8 @@ What the adapter does with a spline solid, and reports in the mesh's `source`:
   ones). A face is never meshed on its own: its edges would not be shared with
   its neighbours.
 - Refusals name the face (`face 12 (BSPLINE, 48.300 mm2): ...`): a surface
-  with no bound (an offset surface), a
-  face no triangulation matches, or `max_facets` exceeded.
+  with no bound (a singular or degenerate offset surface, or an unrecognized
+  surface type), a face no triangulation matches, or `max_facets` exceeded.
 - Memory (#556) is checked before it is spent, against what is available
   (`CAMLIB_MEMORY_BUDGET_BYTES`, else the system's and the container's free
   memory): the kernel's seed facets before they are read, then, from each

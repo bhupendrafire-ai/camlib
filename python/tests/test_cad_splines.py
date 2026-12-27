@@ -550,10 +550,14 @@ class MesherMismatchTest(unittest.TestCase):
         revolved = export_surface_mesh(spline_solids.revolved_spline(), max_error_mm=0.01)
         self.assertLessEqual(revolved.surface_error_mm, 0.01)
         self.assertTrue(any(f["kind"] == "REVOLUTION" for f in revolved.source["face_bounds"]))
+        offset_mesh = export_surface_mesh(spline_solids.offset_surface_solid(), max_error_mm=0.01)
+        self.assertLessEqual(offset_mesh.surface_error_mm, 0.01)
+        self.assertTrue(any(f["kind"] == "OFFSET" for f in offset_mesh.source["face_bounds"]))
         with self.assertRaisesRegex(
-            ValueError, r"^face \d+ \(OFFSET, [0-9.]+ mm2\): no parametric interpolation bound for CAD surface"
+            ValueError,
+            r"^face \d+ \(OFFSET, [0-9.]+ mm2\): GeomAbs_OffsetSurface: cannot certify positive basis normal norm",
         ):
-            export_surface_mesh(spline_solids.offset_surface_solid(), max_error_mm=0.01)
+            export_surface_mesh(spline_solids.singular_offset_surface_solid(), max_error_mm=0.01)
         with self.assertRaisesRegex(
             ValueError,
             r"CAD surface exceeds max_facets 2000 at requested error; face \d+ \(BSPLINE, [0-9.]+ mm2\) has the most",

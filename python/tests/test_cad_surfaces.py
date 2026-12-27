@@ -303,15 +303,21 @@ class ParametricCadTest(unittest.TestCase):
 
 def _ocp_arrays():
     try:
-        from OCP.TColgp import TColgp_Array1OfPnt as Points
-        from OCP.TColStd import TColStd_Array1OfInteger as Integers, TColStd_Array1OfReal as Reals
+        from OCP.TColgp import TColgp_Array1OfPnt as Points, TColgp_Array2OfPnt as Points2
+        from OCP.TColStd import (
+            TColStd_Array1OfInteger as Integers,
+            TColStd_Array1OfReal as Reals,
+            TColStd_Array2OfReal as Reals2,
+        )
     except ImportError:  # pragma: no cover - OCP 8 moved collection aliases.
         from OCP.collections import (
             Array1_double as Reals,
             Array1_gp_Pnt as Points,
             Array1_int as Integers,
+            Array2_double as Reals2,
+            Array2_gp_Pnt as Points2,
         )
-    return Points, Reals, Integers
+    return Points, Reals, Integers, Points2, Reals2
 
 
 def _make_revolved_solid(meridian_edge, p0, p1, angle_rad=None):
@@ -382,7 +388,7 @@ class SurfaceOfRevolutionCadTest(unittest.TestCase):
         from OCP.TopoDS import TopoDS
         from camlib._cad_surface import _local_bounds, _spline_bounds
 
-        Points, Reals, Integers = _ocp_arrays()
+        Points, Reals, Integers, _, _ = _ocp_arrays()
 
         # Rational Bezier, C0 B-spline, C1->C0 OffsetCurve, and analytic meridians.
         p_bez = Points(1, 3)
@@ -523,7 +529,7 @@ class SurfaceOfRevolutionCadTest(unittest.TestCase):
         from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
         from OCP.TopLoc import TopLoc_Location
 
-        Points, Reals, Integers = _ocp_arrays()
+        Points, Reals, Integers, _, _ = _ocp_arrays()
 
         # 1. Full 360° and partial 180° polynomial B-spline vase, moved TopLoc_Location, and slotted cut.
         pts = [(5.0, 0.0), (8.0, 5.0), (6.0, 12.0), (9.0, 20.0)]
@@ -645,15 +651,13 @@ class SurfaceOfRevolutionCadTest(unittest.TestCase):
 
     def test_surface_of_revolution_refusals_name_face_and_cause(self):
         import cadquery as cq
-        from OCP.BRepAdaptor import BRepAdaptor_Surface
-        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
         from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
         from OCP.Geom import (
             Geom_Circle,
             Geom_Hyperbola,
             Geom_Line,
             Geom_OffsetCurve,
-            Geom_OffsetSurface,
             Geom_Parabola,
             Geom_SurfaceOfRevolution,
         )
@@ -681,11 +685,483 @@ class SurfaceOfRevolutionCadTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'face \d+ \(REVOLUTION, .*GeomAbs_OffsetCurve.*parallel'):
             export_curved_solid(bad_face, max_error_mm=0.01, max_facets=None, source={}, cancel=None)
 
-        # Offset surfaces remain explicitly refused by face name.
-        cyl = cq.Solid.makeCylinder(5.0, 10.0)
-        surf = BRepAdaptor_Surface(cyl.Faces()[0].wrapped).Surface().Surface()
-        off_face = cq.Shape.cast(
-            BRepBuilderAPI_MakeFace(Geom_OffsetSurface(surf, 1.0), 0.0, math.pi, 0.0, 5.0, 1e-6).Face()
+
+class OffsetSurfaceCadTest(unittest.TestCase):
+    """Proven derivative bounds and watertight export for GeomAbs_OffsetSurface (#815)."""
+
+    def _assert_certified_watertight(self, solid, max_error_mm=0.01):
+        from test_cad_watertight import (
+            distance_to_mesh,
+            distance_to_solid,
+            edge_points,
+            surface_points,
+            unmatched_edges,
         )
-        with self.assertRaisesRegex(ValueError, r'face \d+ \(.*GeomAbs_OffsetSurface'):
-            export_curved_solid(off_face, max_error_mm=0.01, max_facets=None, source={}, cancel=None)
+
+        mesh = export_surface_mesh(solid, max_error_mm=max_error_mm)
+        self.assertLessEqual(mesh.surface_error_mm, max_error_mm)
+        face_bounds = mesh.source['face_bounds']
+        self.assertTrue(any(f['kind'] == 'OFFSET' for f in face_bounds))
+        self.assertEqual(sum(f['facets'] for f in face_bounds), len(mesh.triangles))
+        fixed = mesh.source['cad_topology_error_mm'] + mesh.source['numerical_guard_mm']
+        for face in face_bounds:
+            bound = face['interpolation_error_mm'] + face['trim_error_mm'] + face['edge_weld_mm'] + fixed
+            self.assertLessEqual(bound, mesh.surface_error_mm + 1e-12)
+        self.assertEqual(unmatched_edges(mesh.triangles), [])
+        tol = mesh.surface_error_mm + 1e-6
+        self.assertLessEqual(distance_to_mesh(surface_points(solid, n=6), mesh.triangles, 0.2), tol)
+        self.assertLessEqual(distance_to_mesh(edge_points(solid, n=10), mesh.triangles, 0.2), tol)
+        self.assertLessEqual(distance_to_solid(solid, mesh.triangles, count=30), tol)
+        return mesh
+
+    def test_offset_surface_derivative_bounds_cover_d2_and_c1_creases(self):
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+        from OCP.Geom import (
+            Geom_BezierCurve,
+            Geom_BezierSurface,
+            Geom_BSplineSurface,
+            Geom_Circle,
+            Geom_ConicalSurface,
+            Geom_CylindricalSurface,
+            Geom_OffsetSurface,
+            Geom_Plane,
+            Geom_SphericalSurface,
+            Geom_SurfaceOfLinearExtrusion,
+            Geom_SurfaceOfRevolution,
+            Geom_ToroidalSurface,
+        )
+        from OCP.GeomAbs import GeomAbs_OffsetSurface
+        from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.TopoDS import TopoDS
+        from camlib._cad_surface import _local_bounds, _spline_bounds
+        from support.spline_solids import saddle_face
+
+        Points, Reals, Integers, Points2, Reals2 = _ocp_arrays()
+        ax3 = gp_Ax3(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+
+        # Rational Bezier surface patch (curved dome without poles).
+        poles = Points2(1, 3, 1, 3)
+        weights = Reals2(1, 3, 1, 3)
+        for i in range(1, 4):
+            for j in range(1, 4):
+                x, y = (i - 2) * 5.0, (j - 2) * 5.0
+                z = 2.0 - 0.04 * (x * x + y * y) + 0.02 * x * y
+                poles.SetValue(i, j, gp_Pnt(x, y, z))
+                weights.SetValue(i, j, 0.75 if (i == 2 and j == 2) else 1.0)
+        rat_bez_s = Geom_BezierSurface(poles, weights)
+
+        cp = Points(1, 3)
+        for i, c in enumerate(((5.0, 0.0, 0.0), (8.0, 0.0, 4.0), (6.0, 0.0, 8.0)), 1):
+            cp.SetValue(i, gp_Pnt(*c))
+        mer_bez = Geom_BezierCurve(cp)
+        ax_z = gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+        circ_mer = Geom_Circle(gp_Ax2(gp_Pnt(8.0, 0.0, 5.0), gp_Dir(0.0, -1.0, 0.0), gp_Dir(1.0, 0.0, 0.0)), 2.0)
+        saddle_surf = BRepAdaptor_Surface(saddle_face().wrapped).Surface().Surface()
+
+        trsf = gp_Trsf()
+        trsf.SetRotation(gp_Ax1(gp_Pnt(10.0, 20.0, 30.0), gp_Dir(1.0, 2.0, 3.0)), 0.7)
+        t2 = gp_Trsf()
+        t2.SetTranslation(gp_Vec(120.0, -40.0, 17.0))
+        trsf.Multiply(t2)
+
+        cases = (
+            ('plane+2', Geom_Plane(ax3), 2.0, 0.0, 5.0, 0.0, 5.0),
+            ('plane-2', Geom_Plane(ax3), -2.0, 0.0, 5.0, 0.0, 5.0),
+            ('cyl+1.5', Geom_CylindricalSurface(ax3, 5.0), 1.5, 0.0, math.pi, 0.0, 5.0),
+            ('cyl-1.5', Geom_CylindricalSurface(ax3, 5.0), -1.5, 0.0, math.pi, 0.0, 5.0),
+            ('cyl0', Geom_CylindricalSurface(ax3, 5.0), 0.0, 0.0, math.pi, 0.0, 5.0),
+            ('sphere+1.5', Geom_SphericalSurface(ax3, 5.0), 1.5, 0.0, math.pi, -0.8, 0.8),
+            ('sphere-1.5', Geom_SphericalSurface(ax3, 5.0), -1.5, 0.0, math.pi, -0.8, 0.8),
+            ('cone+1.5', Geom_ConicalSurface(ax3, math.radians(20.0), 4.0), 1.5, 0.0, math.pi, 0.0, 5.0),
+            ('cone-1.5', Geom_ConicalSurface(ax3, math.radians(20.0), 4.0), -1.5, 0.0, math.pi, 0.0, 5.0),
+            ('torus+1.0', Geom_ToroidalSurface(ax3, 10.0, 3.0), 1.0, 0.0, math.pi, 0.0, math.pi),
+            ('torus-1.5', Geom_ToroidalSurface(ax3, 10.0, 3.0), -1.5, 0.0, math.pi, 0.0, math.pi),
+            ('ext+1.0', Geom_SurfaceOfLinearExtrusion(mer_bez, gp_Dir(0.0, 1.0, 0.0)), 1.0, 0.0, 1.0, 0.0, 5.0),
+            ('rev_bez+1.0', Geom_SurfaceOfRevolution(mer_bez, ax_z), 1.0, 0.0, math.pi, 0.0, 1.0),
+            ('rev_circ+0.5', Geom_SurfaceOfRevolution(circ_mer, ax_z), 0.5, 0.0, math.pi, -1.0, 1.0),
+            ('rat_bez+0.8', rat_bez_s, 0.8, 0.0, 1.0, 0.0, 1.0),
+            ('rat_bez-0.8', rat_bez_s, -0.8, 0.0, 1.0, 0.0, 1.0),
+            ('saddle+0.5', saddle_surf, 0.5, 0.0, 1.0, 0.0, 1.0),
+            ('saddle-0.5', saddle_surf, -0.5, 0.0, 1.0, 0.0, 1.0),
+        )
+        for label, base, d, u0, u1, v0, v1 in cases:
+            face = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, d), u0, u1, v0, v1, 1e-6).Face()
+            for moved in (False, True):
+                f = TopoDS.Face(face.Moved(TopLoc_Location(trsf))) if moved else face
+                ad = BRepAdaptor_Surface(f)
+                self.assertEqual(ad.GetType(), GeomAbs_OffsetSurface)
+                sp = _spline_bounds(ad)
+                whole = _surface_bounds(ad, sp)
+                loc_fn = _local_bounds(ad)
+                with self.subTest(case=label, moved=moved):
+                    for ku in range(7):
+                        u = u0 + (u1 - u0) * (ku + 0.37) / 7.0
+                        for kv in range(7):
+                            v = v0 + (v1 - v0) * (kv + 0.41) / 7.0
+                            p, du, dv, duu, dvv, duv = gp_Pnt(), gp_Vec(), gp_Vec(), gp_Vec(), gp_Vec(), gp_Vec()
+                            ad.D2(u, v, p, du, dv, duu, dvv, duv)
+                            self.assertLessEqual(du.Magnitude(), whole[0] + 1e-9)
+                            self.assertLessEqual(dv.Magnitude(), whole[1] + 1e-9)
+                            self.assertLessEqual(duu.Magnitude(), whole[2] + 1e-9)
+                            self.assertLessEqual(duv.Magnitude(), whole[3] + 1e-9)
+                            self.assertLessEqual(dvv.Magnitude(), whole[4] + 1e-9)
+                    ua, ub = u0 + 0.2 * (u1 - u0), u0 + 0.45 * (u1 - u0)
+                    va, vb = v0 + 0.25 * (v1 - v0), v0 + 0.5 * (v1 - v0)
+                    b_loc = sp.local(ua, ub, va, vb) if sp is not None else (loc_fn(va, vb) if loc_fn else whole)
+                    uv = ((ua, va), (ub, va), (0.5 * (ua + ub), vb))
+                    pts3 = [tuple(ad.Value(*q).Coord()) for q in uv]
+                    bound = _interpolation_error(uv, b_loc)
+                    for wts in ((0.2, 0.3, 0.5), (0.6, 0.1, 0.3)):
+                        q = tuple(sum(w * r[i] for w, r in zip(wts, uv)) for i in (0, 1))
+                        actual = tuple(ad.Value(*q).Coord())
+                        linear = tuple(sum(w * r[i] for w, r in zip(wts, pts3)) for i in range(3))
+                        self.assertLessEqual(math.dist(actual, linear), bound + 1e-9)
+
+        # C1 cubic B-spline basis (interior knot mult = 2 == deg - 1) produces a C0 crease on the offset.
+        p_c1 = Points2(1, 6, 1, 2)
+        xs = (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+        zs = (0.0, 2.0, 2.5, 0.5, 0.0, 1.5)
+        for i in range(1, 7):
+            for j, y in enumerate((0.0, 6.0), 1):
+                p_c1.SetValue(i, j, gp_Pnt(xs[i - 1], y, zs[i - 1] + 0.05 * y))
+        uk, um = Reals(1, 3), Integers(1, 3)
+        for idx, (k, m) in enumerate(((0.0, 4), (0.5, 2), (1.0, 4)), 1):
+            uk.SetValue(idx, k)
+            um.SetValue(idx, m)
+        vk, vm = Reals(1, 2), Integers(1, 2)
+        vk.SetValue(1, 0.0)
+        vk.SetValue(2, 1.0)
+        vm.SetValue(1, 2)
+        vm.SetValue(2, 2)
+        c1_off = BRepBuilderAPI_MakeFace(
+            Geom_OffsetSurface(Geom_BSplineSurface(p_c1, uk, vk, um, vm, 3, 1), 0.5), 1e-6
+        ).Face()
+        sp_c1 = _spline_bounds(BRepAdaptor_Surface(c1_off))
+        self.assertEqual(sp_c1.whole[5], 'lipschitz')
+        self.assertEqual(sp_c1.local(0.4, 0.6, 0.1, 0.9)[5], 'lipschitz')
+        self.assertEqual(len(sp_c1.local(0.1, 0.4, 0.1, 0.9)), 5)
+
+    def test_offset_surface_export_watertight_and_certified(self):
+        import cadquery as cq
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+        from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+        from OCP.Geom import (
+            Geom_BezierCurve,
+            Geom_BezierSurface,
+            Geom_ConicalSurface,
+            Geom_CylindricalSurface,
+            Geom_OffsetSurface,
+            Geom_Plane,
+            Geom_SphericalSurface,
+            Geom_SurfaceOfLinearExtrusion,
+            Geom_SurfaceOfRevolution,
+            Geom_ToroidalSurface,
+        )
+        from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.TopLoc import TopLoc_Location
+        from support.spline_solids import offset_surface_solid
+
+        Points, _, _, Points2, Reals2 = _ocp_arrays()
+        ax3 = gp_Ax3(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+        cp = Points(1, 3)
+        for i, c in enumerate(((5.0, 0.0, 0.0), (8.0, 0.0, 4.0), (6.0, 0.0, 8.0)), 1):
+            cp.SetValue(i, gp_Pnt(*c))
+        mer_bez = Geom_BezierCurve(cp)
+
+        poles = Points2(1, 3, 1, 3)
+        weights = Reals2(1, 3, 1, 3)
+        for i in range(1, 4):
+            for j in range(1, 4):
+                x, y = (i - 2) * 5.0, (j - 2) * 5.0
+                z = 2.0 - 0.04 * (x * x + y * y) + 0.02 * x * y
+                poles.SetValue(i, j, gp_Pnt(x, y, z))
+                weights.SetValue(i, j, 0.75 if (i == 2 and j == 2) else 1.0)
+        rat_bez_s = Geom_BezierSurface(poles, weights)
+
+        saddle_off = offset_surface_solid()
+        trsf = gp_Trsf()
+        trsf.SetRotation(gp_Ax1(gp_Pnt(10.0, 20.0, 30.0), gp_Dir(1.0, 2.0, 3.0)), 0.7)
+        t2 = gp_Trsf()
+        t2.SetTranslation(gp_Vec(120.0, -40.0, 17.0))
+        trsf.Multiply(t2)
+        moved_saddle_off = cq.Shape.cast(saddle_off.wrapped.Moved(TopLoc_Location(trsf)))
+
+        def prism_offset(base, d, u0, u1, v0, v1, vec):
+            face = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, d), u0, u1, v0, v1, 1e-6).Face()
+            return cq.Shape.cast(BRepPrimAPI_MakePrism(face, vec).Shape())
+
+        solids = (
+            ('saddle_offset', saddle_off),
+            ('saddle_offset_moved', moved_saddle_off),
+            ('plane+1', prism_offset(Geom_Plane(ax3), 1.0, 0.0, 6.0, 0.0, 6.0, gp_Vec(0.0, 0.0, -4.0))),
+            (
+                'cyl+1',
+                prism_offset(
+                    Geom_CylindricalSurface(ax3, 5.0), 1.0, 0.0, math.pi / 2, 0.0, 6.0, gp_Vec(-2.0, -2.0, 0.0)
+                ),
+            ),
+            (
+                'cyl-1.5',
+                prism_offset(
+                    Geom_CylindricalSurface(ax3, 5.0), -1.5, 0.0, math.pi / 2, 0.0, 6.0, gp_Vec(-2.0, -2.0, 0.0)
+                ),
+            ),
+            (
+                'sphere+1',
+                prism_offset(
+                    Geom_SphericalSurface(ax3, 5.0), 1.0, 0.0, math.pi / 2, -0.5, 0.5, gp_Vec(-2.0, -2.0, 0.0)
+                ),
+            ),
+            (
+                'sphere-1.5',
+                prism_offset(
+                    Geom_SphericalSurface(ax3, 5.0), -1.5, 0.0, math.pi / 2, -0.5, 0.5, gp_Vec(-2.0, -2.0, 0.0)
+                ),
+            ),
+            (
+                'cone+1',
+                prism_offset(
+                    Geom_ConicalSurface(ax3, math.radians(20.0), 4.0),
+                    1.0,
+                    0.0,
+                    math.pi / 2,
+                    0.0,
+                    5.0,
+                    gp_Vec(-2.0, -2.0, 0.0),
+                ),
+            ),
+            (
+                'cone-1.5',
+                prism_offset(
+                    Geom_ConicalSurface(ax3, math.radians(20.0), 4.0),
+                    -1.5,
+                    0.0,
+                    math.pi / 2,
+                    0.0,
+                    5.0,
+                    gp_Vec(-2.0, -2.0, 0.0),
+                ),
+            ),
+            (
+                'torus+1',
+                prism_offset(
+                    Geom_ToroidalSurface(ax3, 10.0, 3.0), 1.0, 0.0, math.pi / 2, -0.5, 0.5, gp_Vec(-2.0, -2.0, 0.0)
+                ),
+            ),
+            (
+                'torus-1.5',
+                prism_offset(
+                    Geom_ToroidalSurface(ax3, 10.0, 3.0), -1.5, 0.0, math.pi / 2, -0.5, 0.5, gp_Vec(-2.0, -2.0, 0.0)
+                ),
+            ),
+            (
+                'ext+0.8',
+                prism_offset(
+                    Geom_SurfaceOfLinearExtrusion(mer_bez, gp_Dir(0.0, 1.0, 0.0)),
+                    0.8,
+                    0.0,
+                    1.0,
+                    0.0,
+                    5.0,
+                    gp_Vec(-3.0, 0.0, 0.0),
+                ),
+            ),
+            (
+                'rev+0.8',
+                prism_offset(
+                    Geom_SurfaceOfRevolution(mer_bez, gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))),
+                    0.8,
+                    0.0,
+                    math.pi / 2,
+                    0.0,
+                    1.0,
+                    gp_Vec(-3.0, -3.0, 0.0),
+                ),
+            ),
+            ('rat_bez+0.8', prism_offset(rat_bez_s, 0.8, 0.0, 1.0, 0.0, 1.0, gp_Vec(0.0, 0.0, -5.0))),
+            ('rat_bez-0.8', prism_offset(rat_bez_s, -0.8, 0.0, 1.0, 0.0, 1.0, gp_Vec(0.0, 0.0, -5.0))),
+        )
+        for label, solid in solids:
+            with self.subTest(solid=label):
+                self._assert_certified_watertight(solid, max_error_mm=0.01)
+
+    def test_offset_surface_refusals_name_face_and_cause(self):
+        import cadquery as cq
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+        from OCP.Geom import (
+            Geom_BezierCurve,
+            Geom_BezierSurface,
+            Geom_ConicalSurface,
+            Geom_CylindricalSurface,
+            Geom_OffsetSurface,
+            Geom_SphericalSurface,
+            Geom_SurfaceOfRevolution,
+            Geom_ToroidalSurface,
+        )
+        from OCP.GeomAdaptor import GeomAdaptor_Surface
+        from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pnt
+        from camlib._cad_surface import export_curved_solid
+        from support.spline_solids import folded_sheet_block, singular_offset_surface_solid
+
+        Points, _, _, Points2, _ = _ocp_arrays()
+        ax3 = gp_Ax3(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+
+        # Degenerate or inverted analytic offsets are refused cleanly.
+        for base, d, pattern in (
+            (Geom_CylindricalSurface(ax3, 5.0), -6.0, r'offset cylinder radius must stay positive'),
+            (Geom_SphericalSurface(ax3, 5.0), -5.0, r'offset sphere radius must stay positive'),
+            (Geom_SphericalSurface(ax3, 5.0), -6.0, r'offset sphere radius must stay positive'),
+        ):
+            face = cq.Shape.cast(
+                BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, d), 0.0, math.pi, -0.5, 0.5, 1e-6).Face()
+            )
+            with self.assertRaisesRegex(ValueError, rf'face \d+ \(OFFSET, .*{pattern}'):
+                export_curved_solid(face, max_error_mm=0.01, max_facets=None, source={}, cancel=None)
+
+        cone = Geom_ConicalSurface(ax3, math.radians(20.0), 4.0)
+        with self.assertRaisesRegex(ValueError, r'offset cone crosses or collapses at apex'):
+            _surface_bounds(GeomAdaptor_Surface(Geom_OffsetSurface(cone, -5.0), 0.0, math.pi, 0.0, 5.0))
+        with self.assertRaisesRegex(ValueError, r'endless CAD offset cone'):
+            _surface_bounds(GeomAdaptor_Surface(Geom_OffsetSurface(cone, 1.0)))
+        for tor, d in (
+            (Geom_ToroidalSurface(ax3, 10.0, 3.0), -3.0),
+            (Geom_ToroidalSurface(ax3, 10.0, 3.0), -4.0),
+            (Geom_ToroidalSurface(ax3, 2.0, 3.0), 1.0),
+        ):
+            with self.assertRaisesRegex(ValueError, r'offset torus requires regular basis'):
+                _surface_bounds(GeomAdaptor_Surface(Geom_OffsetSurface(tor, d), 0.0, math.pi, 0.0, math.pi))
+
+        # C0 basis B-spline (discontinuous normal) is refused by face name.
+        fold_surf = next(
+            BRepAdaptor_Surface(f.wrapped).Surface().Surface()
+            for f in folded_sheet_block().Faces()
+            if f.geomType() == 'BSPLINE'
+        )
+        fold_off = cq.Shape.cast(BRepBuilderAPI_MakeFace(Geom_OffsetSurface(fold_surf, 0.3, True), 1e-6).Face())
+        with self.assertRaisesRegex(ValueError, r'face \d+ \(OFFSET, .*C0 U-knot'):
+            export_curved_solid(fold_off, max_error_mm=0.01, max_facets=None, source={}, cancel=None)
+
+        # Pinched Bezier solid (singular normal along edge) is refused by face name.
+        with self.assertRaisesRegex(ValueError, r'face \d+ \(OFFSET, .*cannot certify positive basis normal norm'):
+            export_surface_mesh(singular_offset_surface_solid(), max_error_mm=0.01)
+
+        # Off-center interior singularity (Fu = 0 at u = 0.3, neither corner nor midpoint) is refused.
+        ip2 = Points2(1, 4, 1, 2)
+        b_off = (-0.027, 0.063, -0.147, 0.343)
+        for i in range(1, 5):
+            for j, y in enumerate((0.0, 5.0), 1):
+                ip2.SetValue(i, j, gp_Pnt(10.0 * b_off[i - 1], y, 0.0))
+        off_sing = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(Geom_BezierSurface(ip2), 0.5), 1e-6).Face()
+        with self.assertRaisesRegex(ValueError, r'cannot certify positive basis normal norm'):
+            _surface_bounds(BRepAdaptor_Surface(off_sing))
+
+        # Revolution offset whose meridian touches the axis is refused by face name.
+        cp_pole = Points(1, 3)
+        for i, c in enumerate(((0.0, 0.0, 0.0), (4.0, 0.0, 2.0), (6.0, 0.0, 6.0)), 1):
+            cp_pole.SetValue(i, gp_Pnt(*c))
+        rev_pole = Geom_SurfaceOfRevolution(
+            Geom_BezierCurve(cp_pole), gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+        )
+        rev_pole_off = cq.Shape.cast(
+            BRepBuilderAPI_MakeFace(Geom_OffsetSurface(rev_pole, 0.5), 0.0, math.pi, 0.0, 1.0, 1e-6).Face()
+        )
+        with self.assertRaisesRegex(ValueError, r'face \d+ \(OFFSET, .*cannot certify positive revolution normal norm'):
+            export_curved_solid(rev_pole_off, max_error_mm=0.01, max_facets=None, source={}, cancel=None)
+
+        # Negative-nappe cone offset crossing the apex is refused.
+        cone_neg_apex = Geom_ConicalSurface(ax3, 0.5, 5.0)
+        with self.assertRaisesRegex(ValueError, r'offset cone crosses or collapses at apex'):
+            _surface_bounds(GeomAdaptor_Surface(Geom_OffsetSurface(cone_neg_apex, -3.0), 0.0, math.pi, -20.0, -13.0))
+
+        # Non-unit TopLoc_Location scale factor is refused cleanly.
+        from OCP.gp import gp_Trsf
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.TopoDS import TopoDS
+
+        scale2 = gp_Trsf()
+        scale2.SetScale(gp_Pnt(0.0, 0.0, 0.0), 2.0)
+        scaled_cyl = TopoDS.Face(
+            BRepBuilderAPI_MakeFace(
+                Geom_OffsetSurface(Geom_CylindricalSurface(ax3, 5.0), 2.0), 0.0, math.pi, 0.0, 5.0, 1e-6
+            )
+            .Face()
+            .Moved(TopLoc_Location(scale2))
+        )
+        with self.assertRaisesRegex(ValueError, r'non-unit TopLoc_Location scale factor'):
+            _surface_bounds(BRepAdaptor_Surface(scaled_cyl))
+
+    def test_offset_surface_negative_nappe_and_mirrored_handedness(self):
+        """Regression tests for negative-nappe cones, left-handed mirrored analytic bases
+        (`BRepBuilderAPI_Transform(..., copy=True)`), and reflected `Moved(mirror)` faces."""
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform
+        from OCP.Geom import (
+            Geom_Circle,
+            Geom_ConicalSurface,
+            Geom_CylindricalSurface,
+            Geom_OffsetSurface,
+            Geom_SphericalSurface,
+            Geom_SurfaceOfLinearExtrusion,
+            Geom_ToroidalSurface,
+        )
+        from OCP.gp import gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.TopLoc import TopLoc_Location
+        from OCP.TopoDS import TopoDS
+        from camlib._cad_surface import _local_bounds, _spline_bounds
+
+        ax3 = gp_Ax3(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+        mir = gp_Trsf()
+        mir.SetMirror(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)))
+
+        cases = (
+            ('neg_cone', Geom_ConicalSurface(ax3, 0.5, 1.0), 0.5, 0.0, math.pi, -10.0, -4.0),
+            ('pos_cone', Geom_ConicalSurface(ax3, 0.5, 4.0), 2.0, 0.0, math.pi, 0.0, 5.0),
+            ('cyl', Geom_CylindricalSurface(ax3, 5.0), 2.0, 0.0, math.pi, 0.0, 5.0),
+            ('sphere', Geom_SphericalSurface(ax3, 5.0), 2.0, 0.0, math.pi, -0.5, 0.5),
+            ('torus', Geom_ToroidalSurface(ax3, 10.0, 3.0), 2.0, 0.0, math.pi, -0.5, 0.5),
+            (
+                'ext_circle',
+                Geom_SurfaceOfLinearExtrusion(
+                    Geom_Circle(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0)), 5.0), gp_Dir(0.0, 0.0, 1.0)
+                ),
+                2.0,
+                0.0,
+                math.pi,
+                0.0,
+                5.0,
+            ),
+        )
+        for label, base, d, u0, u1, v0, v1 in cases:
+            plain = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, d), u0, u1, v0, v1, 1e-6).Face()
+            moved_mir = TopoDS.Face(plain.Moved(TopLoc_Location(mir)))
+            copied_mir = TopoDS.Face(BRepBuilderAPI_Transform(plain, mir, True).Shape())
+            double_mir = TopoDS.Face(copied_mir.Moved(TopLoc_Location(mir)))
+            for variant, face in (
+                ('plain', plain),
+                ('moved_mirror', moved_mir),
+                ('transform_mirror', copied_mir),
+                ('transform_and_moved_mirror', double_mir),
+            ):
+                ad = BRepAdaptor_Surface(face)
+                sp = _spline_bounds(ad)
+                whole = _surface_bounds(ad, sp)
+                loc_fn = _local_bounds(ad)
+                with self.subTest(case=label, variant=variant):
+                    for ku in range(5):
+                        u = u0 + (u1 - u0) * (ku + 0.37) / 5.0
+                        for kv in range(5):
+                            v = v0 + (v1 - v0) * (kv + 0.41) / 5.0
+                            p, du, dv, duu, dvv, duv = gp_Pnt(), gp_Vec(), gp_Vec(), gp_Vec(), gp_Vec(), gp_Vec()
+                            ad.D2(u, v, p, du, dv, duu, dvv, duv)
+                            self.assertLessEqual(du.Magnitude(), whole[0] + 1e-9)
+                            self.assertLessEqual(dv.Magnitude(), whole[1] + 1e-9)
+                            self.assertLessEqual(duu.Magnitude(), whole[2] + 1e-9)
+                            self.assertLessEqual(duv.Magnitude(), whole[3] + 1e-9)
+                            self.assertLessEqual(dvv.Magnitude(), whole[4] + 1e-9)
+                            if loc_fn is not None:
+                                lb = loc_fn(max(v0, v - 0.5), min(v1, v + 0.5))
+                                self.assertLessEqual(du.Magnitude(), lb[0] + 1e-9)
+                                self.assertLessEqual(duu.Magnitude(), lb[2] + 1e-9)
