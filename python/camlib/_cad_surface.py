@@ -749,27 +749,35 @@ def _unit_normal_bounds(n_u, n_v, n_uu, n_uv, n_vv, s_min):
     return a_u, a_v, nuu, nuv, nvv
 
 
-def _offset_params(adaptor):
-    """Return `(offset, trsf_is_negative)` for a `GeomAbs_OffsetSurface`,
-    refusing non-finite offsets or non-unit `TopLoc_Location` scale factors."""
-    offset = adaptor.OffsetValue()
-    if not math.isfinite(offset):
-        raise ValueError('GeomAbs_OffsetSurface: offset value must be finite')
-    trsf_neg = False
+def _offset_local_adaptor(adaptor):
+    """Return `(local_adaptor, offset)` for a `GeomAbs_OffsetSurface`, refusing
+    non-finite offsets or non-unit `TopLoc_Location` scale factors.
+
+    Unwrapping a `BRepAdaptor_Surface` to its untransformed local
+    `GeomAdaptor_Surface` preserves all derivative norms (a unit-scale `gp_Trsf`
+    is an orthogonal isometry) while avoiding OCCT 7.9 vs 8.0 differences in
+    whether `BRepAdaptor_Surface.OffsetValue()` reflects `Trsf().IsNegative()`.
+    """
+    local = adaptor
     if hasattr(adaptor, 'Trsf'):
         trsf = adaptor.Trsf()
         scale = abs(trsf.ScaleFactor())
         if not math.isfinite(scale) or abs(scale - 1.0) > 1e-12:
             raise ValueError('GeomAbs_OffsetSurface: non-unit TopLoc_Location scale factor is not supported')
-        trsf_neg = bool(trsf.IsNegative())
-    return offset, trsf_neg
+        if hasattr(adaptor, 'AdaptorSurfaceOriginal'):
+            local = adaptor.AdaptorSurfaceOriginal()
+        else:
+            local = adaptor.Surface()
+    offset = local.OffsetValue()
+    if not math.isfinite(offset):
+        raise ValueError('GeomAbs_OffsetSurface: offset value must be finite')
+    return local, offset
 
 
-def _signed_analytic_offset(offset, position, trsf_neg):
-    """Effective outward offset for an analytic basis whose underlying `gp_Ax3`
-    may be left-handed (e.g. mirrored via `BRepBuilderAPI_Transform` or `Moved`)."""
-    underlying_direct = bool(position.Direct()) != trsf_neg
-    return offset if underlying_direct else -offset
+def _signed_analytic_offset(offset, position):
+    """Effective outward offset for an untransformed analytic basis whose
+    `gp_Ax3` may be left-handed (e.g. from `BRepBuilderAPI_Transform`)."""
+    return offset if position.Direct() else -offset
 
 
 def _finite_uv_box(adaptor, label):
@@ -806,8 +814,8 @@ def _analytic_offset_local(adaptor, *, allow_none=False):
         GeomAbs_Torus,
     )
 
-    offset, trsf_neg = _offset_params(adaptor)
-    basis = adaptor.BasisSurface()
+    local, offset = _offset_local_adaptor(adaptor)
+    basis = local.BasisSurface()
     bkind = basis.GetType()
     if offset == 0.0:
         return _local_bounds(basis)
@@ -824,7 +832,7 @@ def _analytic_offset_local(adaptor, *, allow_none=False):
     if bkind == GeomAbs_Sphere:
         sph = basis.Sphere()
         base_r = sph.Radius()
-        signed_offset = _signed_analytic_offset(offset, sph.Position(), trsf_neg)
+        signed_offset = _signed_analytic_offset(offset, sph.Position())
         r_eff = base_r + signed_offset
         if not (math.isfinite(base_r) and base_r > 0.0 and math.isfinite(r_eff) and r_eff > 0.0):
             raise ValueError('GeomAbs_OffsetSurface: offset sphere radius must stay positive')
@@ -839,27 +847,46 @@ def _analytic_offset_local(adaptor, *, allow_none=False):
 
         return sphere_offset
     if bkind == GeomAbs_Cone:
+        from OCP.gp import gp_Pnt, gp_Vec
+
         cone = basis.Cone()
         ref = cone.RefRadius()
         semi = cone.SemiAngle()
-        if not (math.isfinite(ref) and math.isfinite(semi)):
-            raise ValueError('GeomAbs_OffsetSurface: invalid cone basis')
-        signed_offset = _signed_analytic_offset(offset, cone.Position(), trsf_neg)
         sin_a, cos_a = math.sin(semi), math.cos(semi)
-        v_lo, v_hi = adaptor.FirstVParameter(), adaptor.LastVParameter()
+        if not (math.isfinite(ref) and math.isfinite(semi) and cos_a > 0.0):
+            raise ValueError('GeomAbs_OffsetSurface: invalid cone basis')
+        signed_offset = _signed_analytic_offset(offset, cone.Position())
+        v_lo, v_hi = local.FirstVParameter(), local.LastVParameter()
         if not (math.isfinite(v_lo) and math.isfinite(v_hi) and abs(v_lo) < 1e90 and abs(v_hi) < 1e90 and v_hi >= v_lo):
             raise ValueError('no derivative bound for an endless CAD offset cone')
         rb0, rb1 = ref + v_lo * sin_a, ref + v_hi * sin_a
         sign = 1.0 if (rb0 + rb1) >= 0.0 else -1.0
-        shift = sign * signed_offset * cos_a
+        if (rb0 == 0.0 and rb1 == 0.0) or sign * rb0 < -1e-12 or sign * rb1 < -1e-12:
+            raise ValueError('GeomAbs_OffsetSurface: offset cone crosses or collapses at apex')
+        s = signed_offset * cos_a
+        if sign > 0.0:
+            shift = s
+        else:
+            # On the negative nappe (rb < 0), OCCT 7.9 evaluates F + d*n
+            # (shift = -s), whereas OCCT 8.0 uses EquivalentSurface when
+            # RefRadius + s >= 0 (shift = +s). Probe local.D1 at the midpoint
+            # (|rb_mid - s| != |rb_mid + s| since rb_mid < 0 and s != 0).
+            v_mid = 0.5 * (v_lo + v_hi)
+            rb_mid = ref + v_mid * sin_a
+            p_mid, du_mid, dv_mid = gp_Pnt(), gp_Vec(), gp_Vec()
+            try:
+                local.D1(0.0, v_mid, p_mid, du_mid, dv_mid)
+            except Exception as exc:
+                raise ValueError('GeomAbs_OffsetSurface: offset cone crosses or collapses at apex') from exc
+            du_mag = du_mid.Magnitude()
+            err_gen = abs(du_mag - abs(rb_mid - s))
+            err_eq = abs(du_mag - abs(rb_mid + s))
+            tol = 1e-6 * max(1.0, abs(rb_mid), abs(s))
+            if not (math.isfinite(du_mag) and min(err_gen, err_eq) <= tol):
+                raise ValueError('GeomAbs_OffsetSurface: offset cone crosses or collapses at apex')
+            shift = -s if err_gen <= err_eq else s
         ro0, ro1 = rb0 + shift, rb1 + shift
-        if (
-            (rb0 == 0.0 and rb1 == 0.0)
-            or sign * rb0 < -1e-12
-            or sign * rb1 < -1e-12
-            or sign * ro0 <= 0.0
-            or sign * ro1 <= 0.0
-        ):
+        if sign * ro0 <= 0.0 or sign * ro1 <= 0.0:
             raise ValueError('GeomAbs_OffsetSurface: offset cone crosses or collapses at apex')
         off_ref = ref + shift
         abs_sin = abs(sin_a) * (1.0 + 1e-12)
@@ -1772,8 +1799,8 @@ def _offset_surface_bounds(adaptor, cancel=None):
     )
     from OCP.GeomConvert import GeomConvert_BSplineSurfaceToBezierSurface
 
-    offset, trsf_neg = _offset_params(adaptor)
-    basis = adaptor.BasisSurface()
+    local, offset = _offset_local_adaptor(adaptor)
+    basis = local.BasisSurface()
     bkind = basis.GetType()
     if offset == 0.0:
         return _spline_bounds(basis, cancel=cancel)
@@ -1784,23 +1811,22 @@ def _offset_surface_bounds(adaptor, cancel=None):
         from OCP.GeomAdaptor import GeomAdaptor_Curve
         from ._offset_curve import _OffsetExtrusionBounds, offset_curve_bounds
 
-        u0, u1, v0, v1 = _finite_uv_box(adaptor, 'offset extrusion')
+        u0, u1, v0, v1 = _finite_uv_box(local, 'offset extrusion')
         if v1 <= v0:
             v0, v1 = v0 - 1.0, v1 + 1.0
         else:
             v0, v1 = v0 - (v1 - v0), v1 + (v1 - v0)
         bcurve = basis.BasisCurve()
-        signed_offset = -offset if trsf_neg else offset
-        oc = Geom_OffsetCurve(bcurve.Curve(), signed_offset, basis.Direction())
+        oc = Geom_OffsetCurve(bcurve.Curve(), offset, basis.Direction())
         oc_adaptor = GeomAdaptor_Curve(oc, u0, u1)
         return _OffsetExtrusionBounds(offset_curve_bounds(oc_adaptor, 3), v0, v1)
     if bkind == GeomAbs_SurfaceOfRevolution:
-        return _offset_revolution_bounds(adaptor, basis, offset, cancel=cancel)
+        return _offset_revolution_bounds(local, basis, offset, cancel=cancel)
     if bkind == GeomAbs_BezierSurface:
         patch = basis.Bezier()
         bu0, bu1, bv0, bv1 = patch.Bounds()
         hp, is_rat = _patch_to_exact_hp(patch)
-        fu0, fu1, fv0, fv1 = _finite_uv_box(adaptor, 'offset Bezier surface')
+        fu0, fu1, fv0, fv1 = _finite_uv_box(local, 'offset Bezier surface')
         u_lo, u_hi = max(bu0, fu0), min(bu1, fu1)
         v_lo, v_hi = max(bv0, fv0), min(bv1, fv1)
         if not (u_hi > u_lo):
@@ -1847,7 +1873,7 @@ def _offset_surface_bounds(adaptor, cancel=None):
     uknots = [uk.Value(i) for i in range(1, nu + 2)]
     vknots = [vk.Value(i) for i in range(1, nv + 2)]
 
-    fu0, fu1, fv0, fv1 = _finite_uv_box(adaptor, 'offset B-spline surface')
+    fu0, fu1, fv0, fv1 = _finite_uv_box(local, 'offset B-spline surface')
     if periods[0] is None:
         u_lo, u_hi = max(uknots[0], fu0), min(uknots[-1], fu1)
         if not (u_hi > u_lo):
@@ -1904,10 +1930,10 @@ def _offset_surface_whole_bounds(adaptor, spline=None):
         GeomAbs_Torus,
     )
 
-    offset, trsf_neg = _offset_params(adaptor)
+    local, offset = _offset_local_adaptor(adaptor)
     if spline is not None:
         return spline.whole
-    basis = adaptor.BasisSurface()
+    basis = local.BasisSurface()
     if offset == 0.0:
         return _surface_bounds(basis)
     bkind = basis.GetType()
@@ -1917,7 +1943,7 @@ def _offset_surface_whole_bounds(adaptor, spline=None):
     if bkind == GeomAbs_Cylinder:
         cyl = basis.Cylinder()
         base_r = cyl.Radius()
-        signed_offset = _signed_analytic_offset(offset, cyl.Position(), trsf_neg)
+        signed_offset = _signed_analytic_offset(offset, cyl.Position())
         r_eff = base_r + signed_offset
         if not (math.isfinite(base_r) and base_r > 0.0 and math.isfinite(r_eff) and r_eff > 0.0):
             raise ValueError('GeomAbs_OffsetSurface: offset cylinder radius must stay positive')
@@ -1926,20 +1952,20 @@ def _offset_surface_whole_bounds(adaptor, spline=None):
     if bkind == GeomAbs_Sphere:
         sph = basis.Sphere()
         base_r = sph.Radius()
-        signed_offset = _signed_analytic_offset(offset, sph.Position(), trsf_neg)
+        signed_offset = _signed_analytic_offset(offset, sph.Position())
         r_eff = base_r + signed_offset
         if not (math.isfinite(base_r) and base_r > 0.0 and math.isfinite(r_eff) and r_eff > 0.0):
             raise ValueError('GeomAbs_OffsetSurface: offset sphere radius must stay positive')
         r = r_eff * g
         return r, r, r, r, r
     if bkind == GeomAbs_Cone:
-        local = _analytic_offset_local(adaptor)
-        v0, v1 = adaptor.FirstVParameter(), adaptor.LastVParameter()
-        return local(v0, v1)
+        local_fn = _analytic_offset_local(local)
+        v0, v1 = local.FirstVParameter(), local.LastVParameter()
+        return local_fn(v0, v1)
     if bkind == GeomAbs_Torus:
         torus = basis.Torus()
         major, minor = torus.MajorRadius(), torus.MinorRadius()
-        signed_offset = _signed_analytic_offset(offset, torus.Position(), trsf_neg)
+        signed_offset = _signed_analytic_offset(offset, torus.Position())
         r_eff = minor + signed_offset
         if not (
             math.isfinite(major)
@@ -1954,7 +1980,7 @@ def _offset_surface_whole_bounds(adaptor, spline=None):
         rm = r_eff * g
         total = (major + r_eff) * g
         return total, rm, total, rm, rm
-    found = _offset_surface_bounds(adaptor)
+    found = _offset_surface_bounds(local)
     if found is not None:
         return found.whole
     raise ValueError(f'no parametric interpolation bound for CAD offset surface on {bkind}')

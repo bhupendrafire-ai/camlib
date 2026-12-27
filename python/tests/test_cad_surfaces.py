@@ -1071,10 +1071,11 @@ class OffsetSurfaceCadTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r'face \d+ \(OFFSET, .*cannot certify positive revolution normal norm'):
             export_curved_solid(rev_pole_off, max_error_mm=0.01, max_facets=None, source={}, cancel=None)
 
-        # Negative-nappe cone offset crossing the apex is refused.
-        cone_neg_apex = Geom_ConicalSurface(ax3, 0.5, 5.0)
+        # Negative-nappe cone offset crossing the apex is refused (RefRadius + d*cos(a) < 0
+        # so EquivalentSurface is null on both OCCT 7.9 and OCCT 8.0).
+        cone_neg_apex = Geom_ConicalSurface(ax3, 0.5, 1.0)
         with self.assertRaisesRegex(ValueError, r'offset cone crosses or collapses at apex'):
-            _surface_bounds(GeomAdaptor_Surface(Geom_OffsetSurface(cone_neg_apex, -3.0), 0.0, math.pi, -20.0, -13.0))
+            _surface_bounds(GeomAdaptor_Surface(Geom_OffsetSurface(cone_neg_apex, -2.0), 0.0, math.pi, -10.0, -4.0))
 
         # Non-unit TopLoc_Location scale factor is refused cleanly.
         from OCP.gp import gp_Trsf
@@ -1099,25 +1100,44 @@ class OffsetSurfaceCadTest(unittest.TestCase):
         from OCP.BRepAdaptor import BRepAdaptor_Surface
         from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform
         from OCP.Geom import (
+            Geom_BezierCurve,
+            Geom_BezierSurface,
             Geom_Circle,
             Geom_ConicalSurface,
             Geom_CylindricalSurface,
             Geom_OffsetSurface,
             Geom_SphericalSurface,
             Geom_SurfaceOfLinearExtrusion,
+            Geom_SurfaceOfRevolution,
             Geom_ToroidalSurface,
         )
-        from OCP.gp import gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+        from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
         from OCP.TopLoc import TopLoc_Location
         from OCP.TopoDS import TopoDS
         from camlib._cad_surface import _local_bounds, _spline_bounds
 
+        Points, _, _, Points2, _ = _ocp_arrays()
         ax3 = gp_Ax3(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
         mir = gp_Trsf()
         mir.SetMirror(gp_Ax2(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(1.0, 0.0, 0.0)))
 
+        rev_cp = Points(1, 3)
+        for i, c in enumerate(((4.0, 0.0, 0.0), (5.5, 0.0, 3.0), (4.5, 0.0, 6.0)), 1):
+            rev_cp.SetValue(i, gp_Pnt(*c))
+        rev_bez = Geom_SurfaceOfRevolution(
+            Geom_BezierCurve(rev_cp), gp_Ax1(gp_Pnt(0.0, 0.0, 0.0), gp_Dir(0.0, 0.0, 1.0))
+        )
+
+        bs_pts = Points2(1, 3, 1, 3)
+        for i, x in enumerate((0.0, 5.0, 10.0), 1):
+            for j, y in enumerate((0.0, 5.0, 10.0), 1):
+                z = 1.5 if (i == 2 and j == 2) else (0.4 if (i == 2 or j == 2) else 0.0)
+                bs_pts.SetValue(i, j, gp_Pnt(x, y, z))
+        bez_surf = Geom_BezierSurface(bs_pts)
+
         cases = (
-            ('neg_cone', Geom_ConicalSurface(ax3, 0.5, 1.0), 0.5, 0.0, math.pi, -10.0, -4.0),
+            ('neg_cone_pos', Geom_ConicalSurface(ax3, 0.5, 1.0), 0.5, 0.0, math.pi, -10.0, -4.0),
+            ('neg_cone_neg', Geom_ConicalSurface(ax3, 0.5, 1.0), -0.5, 0.0, math.pi, -10.0, -4.0),
             ('pos_cone', Geom_ConicalSurface(ax3, 0.5, 4.0), 2.0, 0.0, math.pi, 0.0, 5.0),
             ('cyl', Geom_CylindricalSurface(ax3, 5.0), 2.0, 0.0, math.pi, 0.0, 5.0),
             ('sphere', Geom_SphericalSurface(ax3, 5.0), 2.0, 0.0, math.pi, -0.5, 0.5),
@@ -1133,6 +1153,8 @@ class OffsetSurfaceCadTest(unittest.TestCase):
                 0.0,
                 5.0,
             ),
+            ('rev_bezier', rev_bez, 0.5, 0.0, math.pi, 0.0, 1.0),
+            ('bezier_surf', bez_surf, 0.5, 0.0, 1.0, 0.0, 1.0),
         )
         for label, base, d, u0, u1, v0, v1 in cases:
             plain = BRepBuilderAPI_MakeFace(Geom_OffsetSurface(base, d), u0, u1, v0, v1, 1e-6).Face()
